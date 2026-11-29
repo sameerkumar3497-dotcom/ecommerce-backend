@@ -52,6 +52,13 @@ export function errorHandler(
     if (err.code === 'P2025') {
       return sendError(res, 404, 'Record not found');
     }
+    if (err.code === 'P2003') {
+      return sendError(
+        res,
+        409,
+        'This record is still referenced by other records',
+      );
+    }
   }
 
   // 4. Anything else is a bug: log it privately (with the request ID), tell the client nothing
