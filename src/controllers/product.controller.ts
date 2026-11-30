@@ -1,0 +1,61 @@
+import { NextFunction, Request, Response } from 'express';
+import type {
+  CreateProductInput,
+  UpdateProductInput,
+  UpdateStockInput,
+} from '../schemas/product.schemas';
+import { productService } from '../services/product.service';
+
+export const productController = {
+  async create(req: Request, res: Response, next: NextFunction) {
+    try {
+      const input: CreateProductInput = req.body;
+      const product = await productService.create(input);
+      res.status(201).json({ product });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async getById(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { id } = req.params as { id: string };
+      const product = await productService.getById(id);
+      res.status(200).json({ product });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async update(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { id } = req.params as { id: string };
+      const input: UpdateProductInput = req.body;
+      const product = await productService.update(id, input);
+      res.status(200).json({ product });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async setStock(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { id } = req.params as { id: string };
+      const input: UpdateStockInput = req.body;
+      const product = await productService.setStock(id, input);
+      res.status(200).json({ product });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async remove(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { id } = req.params as { id: string };
+      await productService.deactivate(id);
+      res.status(204).send();
+    } catch (err) {
+      next(err);
+    }
+  },
+};

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { categoryController } from '../controllers/category.controller';
+import { productController } from '../controllers/product.controller';
 import { authenticate } from '../middlewares/auth.middleware';
 import { authorize } from '../middlewares/authorize.middleware';
 import { validate, validateParams } from '../middlewares/validate.middleware';
@@ -8,6 +9,11 @@ import {
   updateCategorySchema,
 } from '../schemas/category.schemas';
 import { idParamSchema } from '../schemas/common.schemas';
+import {
+  createProductSchema,
+  updateProductSchema,
+  updateStockSchema,
+} from '../schemas/product.schemas';
 
 const router = Router();
 
@@ -34,6 +40,35 @@ router.delete(
   '/categories/:id',
   validateParams(idParamSchema),
   categoryController.remove,
+);
+
+// Products
+router.post(
+  '/products',
+  validate(createProductSchema),
+  productController.create,
+);
+router.get(
+  '/products/:id',
+  validateParams(idParamSchema),
+  productController.getById,
+);
+router.patch(
+  '/products/:id',
+  validateParams(idParamSchema),
+  validate(updateProductSchema),
+  productController.update,
+);
+router.patch(
+  '/products/:id/stock',
+  validateParams(idParamSchema),
+  validate(updateStockSchema),
+  productController.setStock,
+);
+router.delete(
+  '/products/:id',
+  validateParams(idParamSchema),
+  productController.remove,
 );
 
 export default router;
