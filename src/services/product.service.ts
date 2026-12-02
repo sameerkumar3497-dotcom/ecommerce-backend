@@ -1,11 +1,16 @@
 import { randomBytes } from 'node:crypto';
-import { toProductResponse } from '../mappers/product.mapper';
+import {
+  toProductResponse,
+  toPublicDetail,
+  toPublicListItem,
+} from '../mappers/product.mapper';
 import { productRepository } from '../repositories/product.repository';
 import type {
   CreateProductInput,
   UpdateProductInput,
   UpdateStockInput,
 } from '../schemas/product.schemas';
+import type { ListProductsQuery } from '../schemas/productQuery.schemas';
 import {
   ConflictError,
   NotFoundError,
@@ -21,6 +26,49 @@ const categoryNotFound = () =>
   new ValidationError([{ field: 'categoryId', message: 'Category not found' }]);
 
 export const productService = {
+  // ---------- Public ----------
+  async list(query: ListProductsQuery) {
+    const { page, limit, sort, category, minPrice, maxPrice, inStock, search } =
+      query;
+
+    const filters = omitUndefined({
+      categorySlug: category,
+      minPrice,
+      maxPrice,
+      inStock,
+      search,
+    });
+
+    const [items, total] = await productRepository.list({
+      filters,
+      sort,
+      page,
+      limit,
+    });
+    const totalPages = Math.ceil(total / limit);
+
+    return {
+      products: items.map(toPublicListItem),
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasNext: page < totalPages,
+        hasPrev: page > 1,
+      },
+    };
+  },
+
+  async getBySlug(slug: string) {
+    const product = await productRepository.findActiveBySlug(slug);
+    if (!product) {
+      throw new NotFoundError('Product not found');
+    }
+    return toPublicDetail(product);
+  },
+
+  // ---------- Admin ----------
   async create(input: CreateProductInput) {
     const baseSlug = slugify(input.name);
 

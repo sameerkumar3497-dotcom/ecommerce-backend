@@ -10,7 +10,8 @@
     "lint": "eslint src",
     "format": "prettier --write src",
     "seed:admin": "tsx src/scripts/createAdmin.ts",
-    "smoke": "bash scripts/smoke-test.sh"
+    "smoke": "bash scripts/smoke-test.sh",
+    "seed:sample": "tsx src/scripts/seedSample.ts"
   },
   "keywords": [],
   "author": "",

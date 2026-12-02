@@ -5,8 +5,29 @@ import type {
   UpdateStockInput,
 } from '../schemas/product.schemas';
 import { productService } from '../services/product.service';
+import type { ListProductsQuery } from '../schemas/productQuery.schemas';
 
 export const productController = {
+  async list(_req: Request, res: Response, next: NextFunction) {
+    try {
+      const query = res.locals.query as ListProductsQuery;
+      const result = await productService.list(query);
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async getBySlug(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { slug } = req.params as { slug: string };
+      const product = await productService.getBySlug(slug);
+      res.status(200).json({ product });
+    } catch (err) {
+      next(err);
+    }
+  },
+
   async create(req: Request, res: Response, next: NextFunction) {
     try {
       const input: CreateProductInput = req.body;

@@ -35,3 +35,18 @@ export function validateParams(schema: z.ZodType) {
     next();
   };
 }
+
+// Validates and converts the query string (?page=2&sort=price_asc).
+// Express 5 makes req.query read-only, so the cleaned values go in res.locals.query
+export function validateQuery(schema: z.ZodType) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const result = schema.safeParse(req.query);
+
+    if (!result.success) {
+      return next(new ValidationError(toDetails(result.error)));
+    }
+
+    res.locals.query = result.data;
+    next();
+  };
+}
