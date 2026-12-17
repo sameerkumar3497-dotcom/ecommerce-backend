@@ -1,3 +1,7 @@
+import { isCloudinaryConfigured } from '../config/cloudinary';
+import { detectImageType } from '../utils/imageType';
+import { imageStorage } from './imageStorage.service';
+
 import { randomBytes } from 'node:crypto';
 import {
   toProductResponse,
@@ -14,6 +18,8 @@ import type { ListProductsQuery } from '../schemas/productQuery.schemas';
 import {
   ConflictError,
   NotFoundError,
+  ServiceUnavailableError,
+  UnsupportedMediaTypeError,
   ValidationError,
 } from '../utils/AppError';
 import { omitUndefined } from '../utils/omitUndefined';
@@ -133,5 +139,60 @@ export const productService = {
         throw new NotFoundError('Product not found');
       throw err;
     }
+  },
+
+  async setImage(id: string, file: Buffer) {
+    if (!isCloudinaryConfigured) {
+      throw new ServiceUnavailableError('Image uploads are not configured');
+    }
+
+    const product = await productRepository.findById(id);
+    if (!product) {
+      throw new NotFoundError('Product not found');
+    }
+
+    // Check what the file really is (not what its name or header claims)
+    if (!detectImageType(file)) {
+      throw new UnsupportedMediaTypeError(
+        'Only JPEG, PNG and WebP images are allowed',
+      );
+    }
+
+    const uploaded = await imageStorage.upload(file);
+
+    let updated: Awaited<ReturnType<typeof productRepository.update>>;
+    try {
+      updated = await productRepository.update(id, {
+        imageUrl: uploaded.url,
+        imagePublicId: uploaded.publicId,
+      });
+    } catch (err) {
+      // The database save failed, so undo the upload
+      await imageStorage.removeQuietly(uploaded.publicId);
+      if (isPrismaError(err, 'P2025'))
+        throw new NotFoundError('Product not found');
+      throw err;
+    }
+
+    // Only now is it safe to delete the previous image
+    if (product.imagePublicId) {
+      await imageStorage.removeQuietly(product.imagePublicId);
+    }
+
+    return toProductResponse(updated);
+  },
+
+  async removeImage(id: string) {
+    const product = await productRepository.findById(id);
+    if (!product) {
+      throw new NotFoundError('Product not found');
+    }
+    if (!product.imagePublicId) {
+      return; // nothing to remove: calling this twice is fine
+    }
+
+    // Database first, so the shop never points at a deleted image
+    await productRepository.update(id, { imageUrl: null, imagePublicId: null });
+    await imageStorage.removeQuietly(product.imagePublicId);
   },
 };

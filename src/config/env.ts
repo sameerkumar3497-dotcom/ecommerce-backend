@@ -21,4 +21,10 @@ export const env = {
   jwtAccessSecret: required('JWT_ACCESS_SECRET'),
   accessTokenTtlSeconds: 15 * 60,
   refreshTokenTtlDays: 7,
+
+  cloudinary: {
+    cloudName: process.env.CLOUDINARY_CLOUD_NAME,
+    apiKey: process.env.CLOUDINARY_API_KEY,
+    apiSecret: process.env.CLOUDINARY_API_SECRET,
+  },
 };

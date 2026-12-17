@@ -44,3 +44,21 @@ export class ConflictError extends AppError {
     super(409, message);
   }
 }
+
+export class UnsupportedMediaTypeError extends AppError {
+  constructor(message = 'Unsupported media type') {
+    super(415, message);
+  }
+}
+
+export class BadGatewayError extends AppError {
+  constructor(message = 'An upstream service failed') {
+    super(502, message);
+  }
+}
+
+export class ServiceUnavailableError extends AppError {
+  constructor(message = 'Service unavailable') {
+    super(503, message);
+  }
+}

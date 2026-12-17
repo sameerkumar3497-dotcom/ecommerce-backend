@@ -14,6 +14,7 @@ import {
   updateProductSchema,
   updateStockSchema,
 } from '../schemas/product.schemas';
+import { uploadImage } from '../middlewares/upload.middleware';
 
 const router = Router();
 
@@ -69,6 +70,18 @@ router.delete(
   '/products/:id',
   validateParams(idParamSchema),
   productController.remove,
+);
+
+router.put(
+  '/products/:id/image',
+  validateParams(idParamSchema),
+  uploadImage,
+  productController.setImage,
+);
+router.delete(
+  '/products/:id/image',
+  validateParams(idParamSchema),
+  productController.removeImage,
 );
 
 export default router;

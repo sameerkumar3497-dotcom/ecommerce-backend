@@ -1,3 +1,4 @@
+import multer from 'multer';
 import { Prisma } from '@prisma/client';
 import { NextFunction, Request, Response } from 'express';
 import { AppError, NotFoundError } from '../utils/AppError';
@@ -30,6 +31,21 @@ export function errorHandler(
   // 1. Errors we threw on purpose
   if (err instanceof AppError) {
     return sendError(res, err.statusCode, err.message, err.details);
+  }
+
+  // Upload errors from Multer
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return sendError(res, 413, 'Image is too large (maximum 5 MB)');
+    }
+    if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+      return sendError(
+        res,
+        400,
+        'Unexpected file field: send the file in a field named "image"',
+      );
+    }
+    return sendError(res, 400, 'Invalid upload');
   }
 
   // 2. Errors from Express's body parser

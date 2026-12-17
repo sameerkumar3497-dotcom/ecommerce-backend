@@ -6,6 +6,7 @@ import type {
 } from '../schemas/product.schemas';
 import { productService } from '../services/product.service';
 import type { ListProductsQuery } from '../schemas/productQuery.schemas';
+import { BadRequestError } from '../utils/AppError';
 
 export const productController = {
   async list(_req: Request, res: Response, next: NextFunction) {
@@ -74,6 +75,31 @@ export const productController = {
     try {
       const { id } = req.params as { id: string };
       await productService.deactivate(id);
+      res.status(204).send();
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async setImage(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { id } = req.params as { id: string };
+      if (!req.file) {
+        throw new BadRequestError(
+          'Image file is required (form field "image")',
+        );
+      }
+      const product = await productService.setImage(id, req.file.buffer);
+      res.status(200).json({ product });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async removeImage(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { id } = req.params as { id: string };
+      await productService.removeImage(id);
       res.status(204).send();
     } catch (err) {
       next(err);
