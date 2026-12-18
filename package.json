@@ -11,7 +11,8 @@
     "format": "prettier --write src",
     "seed:admin": "tsx src/scripts/createAdmin.ts",
     "smoke": "bash scripts/smoke-test.sh",
-    "seed:sample": "tsx src/scripts/seedSample.ts"
+    "seed:sample": "tsx src/scripts/seedSample.ts",
+    "smoke:clean": "docker compose exec -T postgres psql -U app -d ecommerce -c \"DELETE FROM products WHERE slug LIKE 'smoke-%'; DELETE FROM categories WHERE slug LIKE 'smoke-%';\""
   },
   "keywords": [],
   "author": "",

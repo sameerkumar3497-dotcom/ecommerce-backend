@@ -52,13 +52,39 @@ check_contains() {
   fi
 }
 
-# Reads one field from JSON piped into it.
+# Checks that the last RESPONSE does NOT contain some text.
+check_not_contains() {
+  if echo "$RESPONSE" | grep -q "$2"; then
+    echo "FAIL  $1"
+    echo "      $RESPONSE"
+    FAIL=$((FAIL + 1))
+  else
+    echo "PASS  $1"
+    PASS=$((PASS + 1))
+  fi
+}
+
+# Reads one field from JSON piped into it. Nested fields work: category.id
 get_field() {
-  node -e "let s='';process.stdin.on('data',c=>s+=c).on('end',()=>{try{const v=JSON.parse(s)['$1'];console.log(v===undefined?'':v)}catch(e){console.log('')}})"
+  node -e "
+    let s = '';
+    process.stdin.on('data', c => s += c).on('end', () => {
+      try {
+        let v = JSON.parse(s);
+        for (const k of '$1'.split('.')) v = v?.[k];
+        console.log(v === undefined || v === null ? '' : v);
+      } catch (e) {
+        console.log('');
+      }
+    });
+  "
 }
 
 creds() { echo "{\"email\":\"$1\",\"password\":\"$2\"}"; }
 token_body() { echo "{\"refreshToken\":\"$1\"}"; }
+product_json() {
+  echo "{\"name\":\"$1\",\"description\":\"Smoke test product\",\"pricePaise\":$2,\"categoryId\":\"$3\",\"stock\":$4}"
+}
 
 # Make sure the server is up before testing
 if ! curl -s -o /dev/null "$BASE_URL/health"; then
@@ -114,6 +140,111 @@ else
   echo "SKIP  admin tests (could not log in as $ADMIN_EMAIL, run: npm run seed:admin)"
 fi
 
+# --- Catalog (needs the admin account) ---
+if [ -n "$ADMIN_ACCESS" ]; then
+  STAMP=$(date +%s)
+  NO_SUCH_ID="00000000-0000-4000-8000-000000000000"
+
+  # Categories
+  request POST /admin/categories "{\"name\":\"Smoke Cat $STAMP\"}" "$ADMIN_ACCESS"
+  check "category: create" 201
+  CAT_ID=$(echo "$RESPONSE" | get_field category.id)
+  CAT_SLUG=$(echo "$RESPONSE" | get_field category.slug)
+  request POST /admin/categories "{\"name\":\"Smoke Cat $STAMP\"}" "$ADMIN_ACCESS"
+  check "category: duplicate name" 409
+  request POST /admin/categories "{\"name\":\"Smoke Blocked $STAMP\"}" "$ACCESS"
+  check "category: customer is forbidden" 403
+  request PATCH "/admin/categories/$CAT_ID" '{"description":"Created by the smoke test"}' "$ADMIN_ACCESS"
+  check "category: update" 200
+  request GET /categories
+  check_contains "category: appears in the public list" "$CAT_SLUG"
+
+  # Products (admin)
+  request POST /admin/products "$(product_json "Smoke Item $STAMP" 50000 "$CAT_ID" 5)" "$ADMIN_ACCESS"
+  check "product: create" 201
+  check_contains "product: starting stock is saved" '"stock":5'
+  P1_ID=$(echo "$RESPONSE" | get_field product.id)
+  P1_SLUG=$(echo "$RESPONSE" | get_field product.slug)
+  request POST /admin/products "$(product_json "Smoke Item B $STAMP" 30000 "$CAT_ID" 0)" "$ADMIN_ACCESS"
+  check "product: create a second one (no stock)" 201
+  P2_ID=$(echo "$RESPONSE" | get_field product.id)
+
+  request POST /admin/products '{}' "$ADMIN_ACCESS"
+  check "product: empty body is rejected" 400
+  request POST /admin/products "$(product_json "Smoke Bad $STAMP" 499.5 "$CAT_ID" 1)" "$ADMIN_ACCESS"
+  check "product: decimal price is rejected" 400
+  request POST /admin/products "$(product_json "Smoke Bad $STAMP" 50000 "$NO_SUCH_ID" 1)" "$ADMIN_ACCESS"
+  check "product: unknown category is rejected" 400
+  request POST /admin/products "$(product_json "Smoke Blocked $STAMP" 50000 "$CAT_ID" 1)" "$ACCESS"
+  check "product: customer is forbidden" 403
+
+  request GET "/admin/products/$P1_ID" "" "$ADMIN_ACCESS"
+  check "product: admin can read it" 200
+  request GET "/admin/products/$NO_SUCH_ID" "" "$ADMIN_ACCESS"
+  check "product: unknown id" 404
+  request PATCH "/admin/products/$P1_ID" '{"pricePaise":45000}' "$ADMIN_ACCESS"
+  check "product: update price" 200
+  check_contains "product: new price is saved" '"pricePaise":45000'
+  request PATCH "/admin/products/$P1_ID/stock" '{"quantity":-1}' "$ADMIN_ACCESS"
+  check "product: negative stock is rejected" 400
+  request PATCH "/admin/products/$P1_ID/stock" '{"quantity":7}' "$ADMIN_ACCESS"
+  check "product: set stock" 200
+  check_contains "product: new stock is saved" '"stock":7'
+
+  # Public browsing
+  request GET "/products?category=$CAT_SLUG"
+  check "public list: filter by category" 200
+  check_contains "public list: 2 active products" '"total":2'
+  check_not_contains "public list: hides isActive" '"isActive"'
+  check_not_contains "public list: hides the exact stock" '"stock"'
+  check_not_contains "public list: hides imagePublicId" '"imagePublicId"'
+  request GET "/products?category=$CAT_SLUG&inStock=true"
+  check_contains "public list: inStock filter" '"total":1'
+  request GET "/products?category=$CAT_SLUG&maxPrice=40000"
+  check_contains "public list: maxPrice filter" '"total":1'
+  request GET "/products?category=$CAT_SLUG&sort=price_asc&limit=1"
+  check_contains "public list: cheapest first" "Smoke Item B"
+  check_contains "public list: says there is a next page" '"hasNext":true'
+  request GET "/products?page=0"
+  check "public list: page=0 is rejected" 400
+  request GET "/products?limit=1000"
+  check "public list: limit=1000 is rejected" 400
+  request GET "/products?sort=hack"
+  check "public list: unknown sort is rejected" 400
+
+  request GET "/products/$P1_SLUG"
+  check "public detail: by slug" 200
+  check_contains "public detail: includes the description" '"description"'
+  request GET "/products/no-such-product-$STAMP"
+  check "public detail: unknown slug" 404
+  request GET "/products/BAD_SLUG"
+  check "public detail: invalid slug" 400
+
+  # Image endpoint (these checks need no Cloudinary account)
+  request PUT "/admin/products/$P2_ID/image"
+  check "image: no token" 401
+  request PUT "/admin/products/$P2_ID/image" "" "$ACCESS"
+  check "image: customer is forbidden" 403
+  request PUT "/admin/products/$P2_ID/image" "" "$ADMIN_ACCESS"
+  check "image: missing file is rejected" 400
+
+  # Soft delete
+  request DELETE "/admin/products/$P1_ID" "" "$ADMIN_ACCESS"
+  check "product: deactivate" 204
+  request GET "/products/$P1_SLUG"
+  check "product: inactive product is hidden from customers" 404
+  request GET "/admin/products/$P1_ID" "" "$ADMIN_ACCESS"
+  check_contains "product: admin still sees it as inactive" '"isActive":false'
+  request GET "/products?category=$CAT_SLUG"
+  check_contains "product: public list no longer shows it" '"total":1'
+  request DELETE "/admin/products/$P2_ID" "" "$ADMIN_ACCESS"
+  check "product: deactivate the second one" 204
+  request DELETE "/admin/categories/$CAT_ID" "" "$ADMIN_ACCESS"
+  check "category: cannot be deleted while it has products" 409
+else
+  echo "SKIP  catalog tests (they need the admin account, run: npm run seed:admin)"
+fi
+
 # --- Refresh token rotation ---
 request POST /auth/refresh '{}'
 check "refresh: empty body is rejected" 400
@@ -147,3 +278,4 @@ check "refresh after logout-all is rejected" 401
 echo
 echo "Passed: $PASS   Failed: $FAIL"
 [ "$FAIL" -eq 0 ]
+echo "Tip: remove the test data with: npm run smoke:clean"
