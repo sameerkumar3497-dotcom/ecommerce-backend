@@ -7,6 +7,7 @@ import authRouter from './routes/auth.routes';
 import adminRouter from './routes/admin.routes';
 import categoryRouter from './routes/category.routes';
 import productRouter from './routes/product.routes';
+import cartRouter from './routes/cart.routes';
 import { errorHandler, notFoundHandler } from './middlewares/error.middleware';
 
 export const app = express();
@@ -49,6 +50,7 @@ app.use('/health', healthRouter);
 app.use('/auth', authRouter);
 app.use('/categories', categoryRouter);
 app.use('/products', productRouter);
+app.use('/cart', cartRouter);
 app.use('/admin', adminRouter);
 
 app.use(notFoundHandler);
