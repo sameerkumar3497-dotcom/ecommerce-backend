@@ -86,4 +86,55 @@ export const cartService = {
 
     throw new ConflictError('The cart is busy, please try again');
   },
+
+  // Sets an exact quantity for a product that is already in the cart
+  async setItemQuantity(userId: string, productId: string, quantity: number) {
+    const notInCart = () => new NotFoundError('Item not found in your cart');
+
+    const cart = await cartRepository.findCartId(userId);
+    if (!cart) throw notInCart();
+
+    const existing = await cartRepository.findItem(cart.id, productId);
+    if (!existing) throw notInCart();
+
+    const product = await cartRepository.findPurchasableProduct(productId);
+    const stock = product?.inventory?.quantity ?? 0;
+    if (!product || stock <= 0) {
+      throw new ConflictError(
+        'This product is no longer available. Remove it from your cart',
+      );
+    }
+
+    // Zod already limits the quantity to 10, so exceeding this means the stock is lower
+    if (quantity > Math.min(MAX_QUANTITY_PER_ITEM, stock)) {
+      throw new ConflictError(`Only ${stock} left in stock`);
+    }
+
+    // The line may have been removed since we looked, so check the result
+    if (!(await cartRepository.setItemQuantity(cart.id, productId, quantity))) {
+      throw notInCart();
+    }
+
+    await cartRepository.touch(cart.id);
+    return loadCart(userId);
+  },
+
+  // Removing something that is not there is not an error: the end result is the same
+  async removeItem(userId: string, productId: string) {
+    const cart = await cartRepository.findCartId(userId);
+    if (cart) {
+      await cartRepository.deleteItem(cart.id, productId);
+      await cartRepository.touch(cart.id);
+    }
+    return loadCart(userId);
+  },
+
+  async clear(userId: string) {
+    const cart = await cartRepository.findCartId(userId);
+    if (cart) {
+      await cartRepository.deleteAllItems(cart.id);
+      await cartRepository.touch(cart.id);
+    }
+    return loadCart(userId);
+  },
 };

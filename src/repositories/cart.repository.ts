@@ -33,6 +33,11 @@ export const cartRepository = {
     return prisma.cart.findUnique({ where: { userId }, select: cartSelect });
   },
 
+  // Just the cart's id, or null. Used by operations that must not create a cart
+  findCartId(userId: string) {
+    return prisma.cart.findUnique({ where: { userId }, select: { id: true } });
+  },
+
   // Inactive products do not exist for customers
   findPurchasableProduct(productId: string) {
     return prisma.product.findFirst({
@@ -88,8 +93,30 @@ export const cartRepository = {
     return count === 1;
   },
 
+  // Sets an exact quantity. Returns false if the line no longer exists
+  async setItemQuantity(
+    cartId: string,
+    productId: string,
+    quantity: number,
+  ): Promise<boolean> {
+    const { count } = await prisma.cartItem.updateMany({
+      where: { cartId, productId },
+      data: { quantity },
+    });
+    return count === 1;
+  },
+
   createItem(cartId: string, productId: string, quantity: number) {
     return prisma.cartItem.create({ data: { cartId, productId, quantity } });
+  },
+
+  // Does nothing (and does not fail) if the line is not there
+  deleteItem(cartId: string, productId: string) {
+    return prisma.cartItem.deleteMany({ where: { cartId, productId } });
+  },
+
+  deleteAllItems(cartId: string) {
+    return prisma.cartItem.deleteMany({ where: { cartId } });
   },
 
   // Records the last activity on the cart

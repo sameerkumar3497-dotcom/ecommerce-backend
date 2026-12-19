@@ -1,8 +1,12 @@
 import { Router } from 'express';
 import { cartController } from '../controllers/cart.controller';
 import { authenticate } from '../middlewares/auth.middleware';
-import { validate } from '../middlewares/validate.middleware';
-import { addCartItemSchema } from '../schemas/cart.schemas';
+import { validate, validateParams } from '../middlewares/validate.middleware';
+import {
+  addCartItemSchema,
+  cartItemParamSchema,
+  updateCartItemSchema,
+} from '../schemas/cart.schemas';
 
 const router = Router();
 
@@ -16,6 +20,19 @@ router.use((_req, res, next) => {
 });
 
 router.get('/', cartController.get);
+router.delete('/', cartController.clear);
+
 router.post('/items', validate(addCartItemSchema), cartController.addItem);
+router.patch(
+  '/items/:productId',
+  validateParams(cartItemParamSchema),
+  validate(updateCartItemSchema),
+  cartController.setItemQuantity,
+);
+router.delete(
+  '/items/:productId',
+  validateParams(cartItemParamSchema),
+  cartController.removeItem,
+);
 
 export default router;
