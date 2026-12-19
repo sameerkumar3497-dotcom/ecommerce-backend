@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../config/prisma';
+import { isPrismaError } from '../utils/prismaErrors';
 
 // Everything the cart view needs, loaded together
 const cartSelect = {
@@ -30,5 +31,72 @@ export const cartRepository = {
   // Returns null when the user has no cart yet (we never create one on a read)
   findByUserId(userId: string) {
     return prisma.cart.findUnique({ where: { userId }, select: cartSelect });
+  },
+
+  // Inactive products do not exist for customers
+  findPurchasableProduct(productId: string) {
+    return prisma.product.findFirst({
+      where: { id: productId, isActive: true },
+      select: { id: true, inventory: { select: { quantity: true } } },
+    });
+  },
+
+  // Finds the user's cart, or creates it on the first add
+  async getOrCreate(userId: string) {
+    try {
+      return await prisma.cart.upsert({
+        where: { userId },
+        create: { userId },
+        update: {},
+        select: { id: true },
+      });
+    } catch (err) {
+      if (isPrismaError(err, 'P2002')) {
+        // Two first adds at the same moment: the other request created it
+        return prisma.cart.findUniqueOrThrow({
+          where: { userId },
+          select: { id: true },
+        });
+      }
+      throw err;
+    }
+  },
+
+  findItem(cartId: string, productId: string) {
+    return prisma.cartItem.findUnique({
+      where: { cartId_productId: { cartId, productId } },
+      select: { quantity: true },
+    });
+  },
+
+  countLines(cartId: string) {
+    return prisma.cartItem.count({ where: { cartId } });
+  },
+
+  // Adds to an existing line, but only if the new total stays within the limit.
+  // This is ONE atomic UPDATE, so two simultaneous requests cannot both pass the limit.
+  async incrementIfWithinLimit(
+    cartId: string,
+    productId: string,
+    quantity: number,
+    limit: number,
+  ): Promise<boolean> {
+    const { count } = await prisma.cartItem.updateMany({
+      where: { cartId, productId, quantity: { lte: limit - quantity } },
+      data: { quantity: { increment: quantity } },
+    });
+    return count === 1;
+  },
+
+  createItem(cartId: string, productId: string, quantity: number) {
+    return prisma.cartItem.create({ data: { cartId, productId, quantity } });
+  },
+
+  // Records the last activity on the cart
+  touch(cartId: string) {
+    return prisma.cart.update({
+      where: { id: cartId },
+      data: { updatedAt: new Date() },
+    });
   },
 };

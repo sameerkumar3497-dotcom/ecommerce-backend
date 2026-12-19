@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import { cartController } from '../controllers/cart.controller';
 import { authenticate } from '../middlewares/auth.middleware';
+import { validate } from '../middlewares/validate.middleware';
+import { addCartItemSchema } from '../schemas/cart.schemas';
 
 const router = Router();
 
@@ -14,5 +16,6 @@ router.use((_req, res, next) => {
 });
 
 router.get('/', cartController.get);
+router.post('/items', validate(addCartItemSchema), cartController.addItem);
 
 export default router;
