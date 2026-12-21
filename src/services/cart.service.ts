@@ -1,7 +1,7 @@
 import { MAX_CART_LINES, MAX_QUANTITY_PER_ITEM } from '../config/limits';
 import { toCartResponse } from '../mappers/cart.mapper';
 import { cartRepository } from '../repositories/cart.repository';
-import type { AddCartItemInput } from '../schemas/cart.schemas';
+import type { AddCartItemInput, MergeCartInput } from '../schemas/cart.schemas';
 import { ConflictError, NotFoundError } from '../utils/AppError';
 import { isPrismaError } from '../utils/prismaErrors';
 
@@ -14,6 +14,8 @@ function limitReachedMessage(inCart: number, stock: number) {
     ? `You already have ${inCart} in your cart, and only ${stock} are in stock`
     : `You already have ${inCart} in your cart. The maximum per product is ${MAX_QUANTITY_PER_ITEM}`;
 }
+
+type MergeSkipReason = 'NOT_FOUND' | 'OUT_OF_STOCK' | 'CART_FULL';
 
 const MAX_ATTEMPTS = 5;
 
@@ -136,5 +138,90 @@ export const cartService = {
       await cartRepository.touch(cart.id);
     }
     return loadCart(userId);
+  },
+
+  async mergeGuestCart(userId: string, { items }: MergeCartInput) {
+    // 1. Combine duplicate products, keeping the larger quantity
+    const wanted = new Map<string, number>();
+    for (const { productId, quantity } of items) {
+      wanted.set(productId, Math.max(wanted.get(productId) ?? 0, quantity));
+    }
+
+    const skipped: { productId: string; reason: MergeSkipReason }[] = [];
+    const adjusted: {
+      productId: string;
+      requested: number;
+      applied: number;
+    }[] = [];
+    let merged = 0;
+
+    // 2. Which of these products can be bought right now, and how many are in stock?
+    const products = await cartRepository.findPurchasableProducts([
+      ...wanted.keys(),
+    ]);
+    const stockById = new Map(
+      products.map((p) => [p.id, p.inventory?.quantity ?? 0]),
+    );
+
+    const candidates: {
+      productId: string;
+      requested: number;
+      applied: number;
+    }[] = [];
+    for (const [productId, requested] of wanted) {
+      const stock = stockById.get(productId);
+      if (stock === undefined) {
+        skipped.push({ productId, reason: 'NOT_FOUND' });
+      } else if (stock <= 0) {
+        skipped.push({ productId, reason: 'OUT_OF_STOCK' });
+      } else {
+        // Cap the quantity: never more than the per-product limit or the stock
+        const applied = Math.min(requested, MAX_QUANTITY_PER_ITEM, stock);
+        candidates.push({ productId, requested, applied });
+      }
+    }
+
+    // 3. Only touch the database if there is something to merge (no empty carts get created)
+    if (candidates.length > 0) {
+      const { id: cartId } = await cartRepository.getOrCreate(userId);
+      const inCart = new Set(
+        (await cartRepository.findItems(cartId)).map((i) => i.productId),
+      );
+      let freeSlots = MAX_CART_LINES - inCart.size;
+
+      for (const { productId, requested, applied } of candidates) {
+        let created = false;
+
+        if (!inCart.has(productId)) {
+          if (freeSlots <= 0) {
+            skipped.push({ productId, reason: 'CART_FULL' });
+            continue;
+          }
+          created = await cartRepository.createItemIfAbsent(
+            cartId,
+            productId,
+            applied,
+          );
+          if (created) freeSlots--;
+        }
+
+        if (!created) {
+          // The line already exists (or another request just created it): raise it, never lower it
+          await cartRepository.raiseItemQuantity(cartId, productId, applied);
+        }
+
+        merged++;
+        if (applied < requested) {
+          adjusted.push({ productId, requested, applied });
+        }
+      }
+
+      await cartRepository.touch(cartId);
+    }
+
+    return {
+      cart: await loadCart(userId),
+      merge: { merged, adjusted, skipped },
+    };
   },
 };

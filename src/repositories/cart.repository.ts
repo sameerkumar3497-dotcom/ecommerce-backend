@@ -119,6 +119,47 @@ export const cartRepository = {
     return prisma.cartItem.deleteMany({ where: { cartId } });
   },
 
+  // Active products among the given ids, with their stock.
+  // Inactive and unknown ids are simply missing from the result
+  findPurchasableProducts(ids: string[]) {
+    return prisma.product.findMany({
+      where: { id: { in: ids }, isActive: true },
+      select: { id: true, inventory: { select: { quantity: true } } },
+    });
+  },
+
+  findItems(cartId: string) {
+    return prisma.cartItem.findMany({
+      where: { cartId },
+      select: { productId: true },
+    });
+  },
+
+  // INSERT ... ON CONFLICT DO NOTHING: returns true only if THIS call created the line
+  async createItemIfAbsent(
+    cartId: string,
+    productId: string,
+    quantity: number,
+  ): Promise<boolean> {
+    const { count } = await prisma.cartItem.createMany({
+      data: [{ cartId, productId, quantity }],
+      skipDuplicates: true,
+    });
+    return count === 1;
+  },
+
+  // Raises a quantity to at least `quantity`. It never lowers one. One atomic UPDATE
+  async raiseItemQuantity(
+    cartId: string,
+    productId: string,
+    quantity: number,
+  ): Promise<void> {
+    await prisma.cartItem.updateMany({
+      where: { cartId, productId, quantity: { lt: quantity } },
+      data: { quantity },
+    });
+  },
+
   // Records the last activity on the cart
   touch(cartId: string) {
     return prisma.cart.update({
