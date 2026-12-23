@@ -12,6 +12,9 @@ Built with Node.js, Express, TypeScript, PostgreSQL, Prisma and Redis.
 - Categories and products with admin management
 - Public product browsing with pagination, filters, sorting and search
 - Product images stored on Cloudinary (type, size and content checks)
+- Shopping cart per user, with stock and quantity limits checked on every change
+- The cart always shows current prices and flags items that are no longer available
+- Guest cart merge after login (idempotent, quantities capped, unavailable items skipped)
 - Stock tracked in a separate inventory table
 - Request validation with Zod
 - Centralized error handling with custom error classes
@@ -116,6 +119,12 @@ The API runs at `http://localhost:3000`. Check `http://localhost:3000/health`.
 |---|---|---|
 | GET | `/auth/me` | Current user |
 | POST | `/auth/logout-all` | Revoke all refresh tokens of the user |
+| GET | `/cart` | Your cart with current prices, line totals and availability flags |
+| POST | `/cart/items` | Add a product (`productId`, `quantity`). Adds to an existing line |
+| PATCH | `/cart/items/:productId` | Set an exact quantity |
+| DELETE | `/cart/items/:productId` | Remove a product from the cart |
+| DELETE | `/cart` | Empty the cart |
+| POST | `/cart/merge` | Merge a guest cart after login |
 
 ### Admin only
 
@@ -187,6 +196,59 @@ curl -X PUT http://localhost:3000/admin/products/<id>/image \
 Only JPEG, PNG and WebP up to 5 MB are accepted. The file type is checked from the file's
 content, not its name.
 
+### Using the cart
+
+All cart routes need a logged-in user, and the cart is chosen from the access token (there is
+no user id in any URL).
+
+```bash
+curl -X POST http://localhost:3000/cart/items \
+  -H "Authorization: Bearer <access token>" \
+  -H "Content-Type: application/json" \
+  -d '{"productId":"<product id>","quantity":2}'
+```
+
+Every cart route returns the whole updated cart:
+
+```json
+{
+  "cart": {
+    "items": [
+      {
+        "productId": "...",
+        "name": "Running Shoe X",
+        "slug": "running-shoe-x",
+        "imageUrl": null,
+        "unitPricePaise": 249900,
+        "quantity": 2,
+        "lineTotalPaise": 499800,
+        "maxQuantity": 10,
+        "issue": null
+      }
+    ],
+    "summary": { "lineCount": 1, "itemCount": 2, "subtotalPaise": 499800, "hasIssues": false }
+  }
+}
+```
+
+`issue` is `null`, `PRODUCT_UNAVAILABLE`, `OUT_OF_STOCK` or `NOT_ENOUGH_STOCK`. The summary only
+counts lines with no issue. At most 10 units of one product and 50 different products fit in a cart.
+
+### Merging a guest cart
+
+A visitor's cart lives in the browser. After login, send it once:
+
+```bash
+curl -X POST http://localhost:3000/cart/merge \
+  -H "Authorization: Bearer <access token>" \
+  -H "Content-Type: application/json" \
+  -d '{"items":[{"productId":"<product id>","quantity":2}]}'
+```
+
+The response has the updated `cart` and a `merge` report with `merged`, `adjusted` (quantities that
+were capped) and `skipped` (products that are unknown, out of stock, or did not fit). Merging
+keeps the **larger** quantity, so repeating the request is safe.
+
 ### Errors
 
 Every error has the same shape:
@@ -240,6 +302,12 @@ scripts/         smoke test
 - **Stable pagination:** every sort ends with a tie-breaker on `id`, and sort values are whitelisted.
 - **Safe uploads:** file content is checked (not the name), only admins can upload, and files are stored outside the server.
 - **Safe errors and logs:** unexpected errors return a generic message and are logged with a request ID. Logs never contain bodies or tokens.
+- **The cart stores no prices:** it shows current prices, and the price is only frozen when an order is placed.
+- **A cart does not reserve stock:** it warns about problems, and checkout is the place that enforces availability.
+- **Race-safe limits:** the per-product limit is part of a single atomic `UPDATE`, so parallel requests cannot exceed it.
+- **Idempotent operations:** removing, setting a quantity and merging can be repeated safely, which makes retries harmless.
+- **No IDs for other users:** the cart is found from the access token, so there is nothing to tamper with in the URL.
+- **Private responses:** cart responses are sent with `Cache-Control: private, no-store`.
 
 ## Roadmap
 
@@ -247,7 +315,7 @@ scripts/         smoke test
 - [x] Week 2: database schema, authentication
 - [x] Week 3: roles, validation, error handling, logging
 - [x] Week 4: products, categories, browsing, images
-- [ ] Week 5: cart
+- [x] Week 5: shopping cart
 - [ ] Week 6: orders and concurrency
 - [ ] Week 7: payments
 - [ ] Week 8: Redis caching and rate limiting
