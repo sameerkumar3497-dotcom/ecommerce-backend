@@ -64,6 +64,17 @@ check_not_contains() {
   fi
 }
 
+# Compares two values (used by the race test).
+check_equals() {
+  if [ "$2" = "$3" ]; then
+    echo "PASS  $1"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL  $1 (expected $2, got $3)"
+    FAIL=$((FAIL + 1))
+  fi
+}
+
 # Reads one field from JSON piped into it. Nested fields work: category.id
 get_field() {
   node -e "
@@ -84,6 +95,10 @@ creds() { echo "{\"email\":\"$1\",\"password\":\"$2\"}"; }
 token_body() { echo "{\"refreshToken\":\"$1\"}"; }
 product_json() {
   echo "{\"name\":\"$1\",\"description\":\"Smoke test product\",\"pricePaise\":$2,\"categoryId\":\"$3\",\"stock\":$4}"
+}
+
+cart_item_json() {
+  echo "{\"productId\":\"$1\",\"quantity\":$2}"
 }
 
 # Make sure the server is up before testing
@@ -243,6 +258,170 @@ if [ -n "$ADMIN_ACCESS" ]; then
   check "category: cannot be deleted while it has products" 409
 else
   echo "SKIP  catalog tests (they need the admin account, run: npm run seed:admin)"
+fi
+
+# --- Cart (needs the admin account to create test products) ---
+if [ -n "$ADMIN_ACCESS" ]; then
+  CSTAMP=$(date +%s)
+  NO_SUCH_ID="00000000-0000-4000-8000-000000000000"
+
+  # Test data: a category, four products, and a second customer
+  request POST /admin/categories "{\"name\":\"Smoke Cart Cat $CSTAMP\"}" "$ADMIN_ACCESS"
+  check "cart setup: category" 201
+  CCAT_ID=$(echo "$RESPONSE" | get_field category.id)
+  request POST /admin/products "$(product_json "Smoke Cart A $CSTAMP" 50000 "$CCAT_ID" 5)" "$ADMIN_ACCESS"
+  check "cart setup: product A (stock 5)" 201
+  PA=$(echo "$RESPONSE" | get_field product.id)
+  request POST /admin/products "$(product_json "Smoke Cart B $CSTAMP" 30000 "$CCAT_ID" 20)" "$ADMIN_ACCESS"
+  check "cart setup: product B (stock 20)" 201
+  PB=$(echo "$RESPONSE" | get_field product.id)
+  request POST /admin/products "$(product_json "Smoke Cart C $CSTAMP" 20000 "$CCAT_ID" 0)" "$ADMIN_ACCESS"
+  check "cart setup: product C (no stock)" 201
+  PC=$(echo "$RESPONSE" | get_field product.id)
+  request POST /admin/products "$(product_json "Smoke Cart D $CSTAMP" 10000 "$CCAT_ID" 20)" "$ADMIN_ACCESS"
+  check "cart setup: product D (stock 20)" 201
+  PD=$(echo "$RESPONSE" | get_field product.id)
+  request POST /auth/login "$(creds "$ROLE_EMAIL" "$PASSWORD")"
+  check "cart setup: second customer logs in" 200
+  ACCESS2=$(echo "$RESPONSE" | get_field accessToken)
+
+  # Access rules
+  request GET /cart
+  check "cart: no token" 401
+  request POST /cart/items "$(cart_item_json "$PA" 1)"
+  check "cart: add without a token" 401
+  request DELETE /cart
+  check "cart: clear without a token" 401
+
+  # A new user starts with an empty cart (and a GET creates nothing)
+  request GET /cart "" "$ACCESS"
+  check "cart: view a new user's cart" 200
+  check_contains "cart: it starts empty" '"items":\[\]'
+
+  # Adding
+  request POST /cart/items "$(cart_item_json "$PA" 2)" "$ACCESS"
+  check "cart: add a product" 200
+  check_contains "cart: line total is price x quantity" '"lineTotalPaise":100000'
+  request POST /cart/items "$(cart_item_json "$PA" 1)" "$ACCESS"
+  check "cart: add the same product again" 200
+  check_contains "cart: quantities add up" '"quantity":3'
+  request POST /cart/items "$(cart_item_json "$PA" 3)" "$ACCESS"
+  check "cart: adding past the stock is refused" 409
+  request POST /cart/items "$(cart_item_json "$PA" 0)" "$ACCESS"
+  check "cart: quantity 0 is rejected" 400
+  request POST /cart/items "$(cart_item_json "$PA" 11)" "$ACCESS"
+  check "cart: quantity 11 is rejected" 400
+  request POST /cart/items "$(cart_item_json "$NO_SUCH_ID" 1)" "$ACCESS"
+  check "cart: unknown product" 404
+  request POST /cart/items "$(cart_item_json "$PC" 1)" "$ACCESS"
+  check "cart: out-of-stock product is refused" 409
+  request POST /cart/items "$(cart_item_json "$PB" 10)" "$ACCESS"
+  check "cart: add a second product (10 units)" 200
+  request POST /cart/items "$(cart_item_json "$PB" 1)" "$ACCESS"
+  check "cart: the limit of 10 per product" 409
+
+  # Totals (A: 3 x 50000, B: 10 x 30000)
+  request GET /cart "" "$ACCESS"
+  check_contains "cart: subtotal adds the lines" '"subtotalPaise":450000'
+  check_contains "cart: counts the lines" '"lineCount":2'
+  check_contains "cart: counts the units" '"itemCount":13'
+  check_not_contains "cart: hides imagePublicId" '"imagePublicId"'
+
+  # The cart always uses the current price
+  request PATCH "/admin/products/$PA" '{"pricePaise":60000}' "$ADMIN_ACCESS"
+  check "cart: admin changes a price" 200
+  request GET /cart "" "$ACCESS"
+  check_contains "cart: shows the new price" '"subtotalPaise":480000'
+
+  # Changing quantities
+  request PATCH "/cart/items/$PA" '{"quantity":4}' "$ACCESS"
+  check "cart: set an exact quantity" 200
+  check_contains "cart: new subtotal" '"subtotalPaise":540000'
+  request PATCH "/cart/items/$PA" '{"quantity":6}' "$ACCESS"
+  check "cart: quantity above the stock is refused" 409
+  request PATCH "/cart/items/$PA" '{"quantity":0}' "$ACCESS"
+  check "cart: quantity 0 is rejected (use DELETE)" 400
+  request PATCH "/cart/items/$PC" '{"quantity":1}' "$ACCESS"
+  check "cart: changing an item that is not in the cart" 404
+  request PATCH "/cart/items/abc" '{"quantity":1}' "$ACCESS"
+  check "cart: invalid product id" 400
+
+  # Stock drops after the product was added
+  request PATCH "/admin/products/$PA/stock" '{"quantity":2}' "$ADMIN_ACCESS"
+  check "cart: admin lowers the stock" 200
+  request GET /cart "" "$ACCESS"
+  check_contains "cart: flags not enough stock" '"issue":"NOT_ENOUGH_STOCK"'
+  check_contains "cart: reports the problem" '"hasIssues":true'
+  check_contains "cart: subtotal skips the problem line" '"subtotalPaise":300000'
+  request PATCH "/cart/items/$PA" '{"quantity":2}' "$ACCESS"
+  check "cart: lowering a quantity fixes the warning" 200
+  check_contains "cart: no problems left" '"hasIssues":false'
+
+  # A product becomes unavailable
+  request POST /cart/items "$(cart_item_json "$PD" 1)" "$ACCESS"
+  check "cart: add product D" 200
+  request DELETE "/admin/products/$PD" "" "$ADMIN_ACCESS"
+  check "cart: admin deactivates D" 204
+  request GET /cart "" "$ACCESS"
+  check_contains "cart: flags the unavailable product" '"issue":"PRODUCT_UNAVAILABLE"'
+  request PATCH "/cart/items/$PD" '{"quantity":2}' "$ACCESS"
+  check "cart: an unavailable product cannot be changed" 409
+  request DELETE "/cart/items/$PD" "" "$ACCESS"
+  check "cart: remove the unavailable product" 200
+  check_not_contains "cart: it is gone" 'PRODUCT_UNAVAILABLE'
+
+  # Removing
+  request DELETE "/cart/items/$PB" "" "$ACCESS"
+  check "cart: remove an item" 200
+  request DELETE "/cart/items/$PB" "" "$ACCESS"
+  check "cart: removing it again is harmless" 200
+
+  # Race test: 15 parallel adds of 1 unit. The limit is 10, so exactly 10 must succeed
+  RACE_OK=$( ( for i in $(seq 1 15); do
+      curl -s -o /dev/null -w "%{http_code}\n" -X POST "$BASE_URL/cart/items" \
+        -H "Authorization: Bearer $ACCESS" -H "Content-Type: application/json" \
+        -d "$(cart_item_json "$PB" 1)" &
+    done; wait ) | grep -c '^200$' )
+  check_equals "cart: 15 parallel adds fill exactly 10 units (race test)" 10 "$RACE_OK"
+  request GET /cart "" "$ACCESS"
+  check_contains "cart: quantity after the race is 10" '"quantity":10'
+
+  # Private data must not be cached
+  CACHE_HEADER=$(curl -s -D - -o /dev/null "$BASE_URL/cart" -H "Authorization: Bearer $ACCESS" | grep -ci "cache-control: private, no-store")
+  check_equals "cart: response is private and not cacheable" 1 "$CACHE_HEADER"
+
+  # Another user has a separate cart
+  request GET /cart "" "$ACCESS2"
+  check_contains "cart: another user's cart is empty" '"items":\[\]'
+
+  # Guest cart merge (product A has stock 2, B has stock 20, C has none)
+  request POST /cart/merge '{}' "$ACCESS2"
+  check "merge: a missing list is rejected" 400
+  MERGE_BODY="{\"items\":[$(cart_item_json "$PA" 2),$(cart_item_json "$PB" 50),$(cart_item_json "$PC" 1),$(cart_item_json "$NO_SUCH_ID" 1)]}"
+  request POST /cart/merge "$MERGE_BODY" "$ACCESS2"
+  check "merge: guest cart is merged" 200
+  check_contains "merge: two items were merged" '"merged":2'
+  check_contains "merge: quantity is capped at the limit" '"applied":10'
+  check_contains "merge: out-of-stock item is skipped" 'OUT_OF_STOCK'
+  check_contains "merge: unknown item is skipped" 'NOT_FOUND'
+  request POST /cart/merge "$MERGE_BODY" "$ACCESS2"
+  check "merge: repeating it is safe" 200
+  check_contains "merge: repeating does not add up (12 units)" '"itemCount":12'
+  request POST /cart/merge '{"items":[]}' "$ACCESS2"
+  check "merge: an empty list is fine" 200
+
+  # Clearing
+  request DELETE /cart "" "$ACCESS2"
+  check "cart: clear the cart" 200
+  check_contains "cart: it is empty again" '"items":\[\]'
+
+  # Hide the test products from the shop
+  for TEST_PRODUCT in "$PA" "$PB" "$PC"; do
+    request DELETE "/admin/products/$TEST_PRODUCT" "" "$ADMIN_ACCESS"
+    check "cart cleanup: hide a test product" 204
+  done
+else
+  echo "SKIP  cart tests (they need the admin account, run: npm run seed:admin)"
 fi
 
 # --- Refresh token rotation ---
