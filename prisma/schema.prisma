@@ -22,6 +22,7 @@ model User {
   updatedAt     DateTime       @updatedAt @map("updated_at")
   refreshTokens RefreshToken[]
   cart          Cart?
+  orders        Order[]
 
   @@map("users")
 }
@@ -52,20 +53,21 @@ model Category {
 }
 
 model Product {
-  id            String     @id @default(uuid())
+  id            String      @id @default(uuid())
   name          String
-  slug          String     @unique
+  slug          String      @unique
   description   String
-  pricePaise    Int        @map("price_paise")
-  imageUrl      String?    @map("image_url")
-  imagePublicId String?    @map("image_public_id")
-  isActive      Boolean    @default(true) @map("is_active")
-  categoryId    String     @map("category_id")
-  category      Category   @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  pricePaise    Int         @map("price_paise")
+  imageUrl      String?     @map("image_url")
+  imagePublicId String?     @map("image_public_id")
+  isActive      Boolean     @default(true) @map("is_active")
+  categoryId    String      @map("category_id")
+  category      Category    @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   inventory     Inventory?
   cartItems     CartItem[]
-  createdAt     DateTime   @default(now()) @map("created_at")
-  updatedAt     DateTime   @updatedAt @map("updated_at")
+  orderItems    OrderItem[]
+  createdAt     DateTime    @default(now()) @map("created_at")
+  updatedAt     DateTime    @updatedAt @map("updated_at")
 
   @@index([categoryId, pricePaise])
   @@map("products")
@@ -105,4 +107,65 @@ model CartItem {
   @@unique([cartId, productId])
   @@index([productId])
   @@map("cart_items")
+}
+
+enum OrderStatus {
+  PENDING
+  PAID
+  SHIPPED
+  DELIVERED
+  CANCELLED
+}
+
+model Order {
+  id          String      @id @default(uuid())
+  orderNumber Int         @unique @default(autoincrement()) @map("order_number")
+  userId      String      @map("user_id")
+  user        User        @relation(fields: [userId], references: [id], onDelete: Restrict)
+  status      OrderStatus @default(PENDING)
+
+  subtotalPaise    Int @map("subtotal_paise")
+  shippingFeePaise Int @default(0) @map("shipping_fee_paise")
+  totalPaise       Int @map("total_paise")
+
+  shippingName       String  @map("shipping_name")
+  shippingPhone      String  @map("shipping_phone")
+  shippingLine1      String  @map("shipping_line1")
+  shippingLine2      String? @map("shipping_line2")
+  shippingCity       String  @map("shipping_city")
+  shippingState      String  @map("shipping_state")
+  shippingPostalCode String  @map("shipping_postal_code")
+  shippingCountry    String  @default("IN") @map("shipping_country")
+
+  idempotencyKey String?   @map("idempotency_key")
+  expiresAt      DateTime  @map("expires_at")
+  paidAt         DateTime? @map("paid_at")
+  shippedAt      DateTime? @map("shipped_at")
+  deliveredAt    DateTime? @map("delivered_at")
+  cancelledAt    DateTime? @map("cancelled_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  items OrderItem[]
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt])
+  @@index([status, expiresAt])
+  @@map("orders")
+}
+
+model OrderItem {
+  id             String  @id @default(uuid())
+  orderId        String  @map("order_id")
+  order          Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId      String  @map("product_id")
+  product        Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  productName    String  @map("product_name")
+  unitPricePaise Int     @map("unit_price_paise")
+  quantity       Int
+  lineTotalPaise Int     @map("line_total_paise")
+
+  @@unique([orderId, productId])
+  @@index([productId])
+  @@map("order_items")
 }
