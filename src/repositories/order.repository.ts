@@ -45,6 +45,14 @@ export const orderRepository = {
       FOR UPDATE`;
   },
 
+  // Finds the order that was created with this key (if any)
+  findByKey(tx: Tx, userId: string, idempotencyKey: string) {
+    return tx.order.findFirst({
+      where: { userId, idempotencyKey },
+      include: orderInclude,
+    });
+  },
+
   // The rows are already locked by us, so a plain decrement is safe
   decrementStock(tx: Tx, productId: string, quantity: number) {
     return tx.inventory.update({

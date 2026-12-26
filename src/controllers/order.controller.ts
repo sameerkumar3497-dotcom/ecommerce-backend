@@ -10,7 +10,20 @@ export const orderController = {
         throw new UnauthorizedError();
       }
       const input: CreateOrderInput = req.body;
-      const order = await orderService.checkout(req.user.id, input);
+      const idempotencyKey = res.locals.idempotencyKey as string | undefined;
+
+      const { order, replayed } = await orderService.checkout(
+        req.user.id,
+        input,
+        idempotencyKey,
+      );
+
+      if (replayed) {
+        // The same request was already handled: return that order, not a new one
+        res.set('Idempotent-Replayed', 'true');
+        res.status(200).json({ order });
+        return;
+      }
       res.status(201).json({ order });
     } catch (err) {
       next(err);

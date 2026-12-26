@@ -6,9 +6,13 @@ import {
 import { prisma } from '../config/prisma';
 import { toOrderResponse } from '../mappers/order.mapper';
 import { orderRepository } from '../repositories/order.repository';
+import type { OrderWithItems } from '../repositories/order.repository';
 import type { CreateOrderInput } from '../schemas/order.schemas';
 import { ConflictError, ServiceUnavailableError } from '../utils/AppError';
 import { isPrismaError } from '../utils/prismaErrors';
+
+type Shipping = CreateOrderInput['shipping'];
+type Placed = { order: OrderWithItems; replayed: boolean };
 
 type CartProblem = {
   productId: string;
@@ -21,21 +25,54 @@ const MAX_TX_ATTEMPTS = 3;
 const busy = () =>
   new ServiceUnavailableError('The shop is busy, please try again');
 
+// The same key must always mean the same request
+function replay(existing: OrderWithItems, shipping: Shipping): Placed {
+  const sameRequest =
+    existing.shippingName === shipping.name &&
+    existing.shippingPhone === shipping.phone &&
+    existing.shippingLine1 === shipping.line1 &&
+    (existing.shippingLine2 ?? undefined) === shipping.line2 &&
+    existing.shippingCity === shipping.city &&
+    existing.shippingState === shipping.state &&
+    existing.shippingPostalCode === shipping.postalCode;
+
+  if (!sameRequest) {
+    throw new ConflictError(
+      'This Idempotency-Key was already used with different details',
+    );
+  }
+  return { order: existing, replayed: true };
+}
+
 // Everything inside prisma.$transaction(...) is ONE all-or-nothing unit
 async function placeOrder(
   userId: string,
-  shipping: CreateOrderInput['shipping'],
-) {
-  const order = await prisma.$transaction(
+  shipping: Shipping,
+  idempotencyKey?: string,
+): Promise<Placed> {
+  return prisma.$transaction(
     async (tx) => {
-      // 1. Lock the cart row: a double-click on "Place order" runs one checkout after the other
+      // 1. Lock the cart row: other checkouts of this user wait here until we finish
       const cart = await orderRepository.lockCart(tx, userId);
+
+      // 2. A retry of a checkout that already worked? Return that order, change nothing.
+      //    Because we hold the cart lock, a parallel request with the same key waits
+      //    for the first one to commit and then finds its order here.
+      if (idempotencyKey) {
+        const existing = await orderRepository.findByKey(
+          tx,
+          userId,
+          idempotencyKey,
+        );
+        if (existing) return replay(existing, shipping);
+      }
+
       if (!cart) throw new ConflictError('Your cart is empty');
 
       const items = await orderRepository.findCartItems(tx, cart.id);
       if (items.length === 0) throw new ConflictError('Your cart is empty');
 
-      // 2. Lock the stock rows (fixed order) and read the up-to-date quantities
+      // 3. Lock the stock rows (fixed order) and read the up-to-date quantities
       const stockRows = await orderRepository.lockStock(
         tx,
         items.map((item) => item.productId),
@@ -44,7 +81,7 @@ async function placeOrder(
         stockRows.map((row) => [row.product_id, row.quantity]),
       );
 
-      // 3. Re-check every line now that we hold the locks, and report ALL problems at once
+      // 4. Re-check every line now that we hold the locks, and report ALL problems at once
       const problems: CartProblem[] = [];
       for (const item of items) {
         const available = stockById.get(item.productId) ?? 0;
@@ -69,7 +106,7 @@ async function placeOrder(
         );
       }
 
-      // 4. Work out the amounts. This is the price SNAPSHOT: copied now, frozen forever
+      // 5. Work out the amounts. This is the price SNAPSHOT: copied now, frozen forever
       const lines = items.map((item) => ({
         productId: item.productId,
         productName: item.product.name,
@@ -87,14 +124,15 @@ async function placeOrder(
         );
       }
 
-      // 5. Take the stock. The rows are locked by us, so nobody can interfere
+      // 6. Take the stock. The rows are locked by us, so nobody can interfere
       for (const line of lines) {
         await orderRepository.decrementStock(tx, line.productId, line.quantity);
       }
 
-      // 6. Create the order and its items together
+      // 7. Create the order and its items together
       const created = await orderRepository.createOrder(tx, {
         userId,
+        idempotencyKey: idempotencyKey ?? null,
         subtotalPaise,
         shippingFeePaise: SHIPPING_FEE_PAISE,
         totalPaise: subtotalPaise + SHIPPING_FEE_PAISE,
@@ -109,28 +147,48 @@ async function placeOrder(
         items: { create: lines },
       });
 
-      // 7. Empty the cart (the cart row itself stays)
+      // 8. Empty the cart (the cart row itself stays)
       await orderRepository.clearCart(tx, cart.id);
 
-      return created;
+      return { order: created, replayed: false };
     },
     // Waiting buyers queue up behind a lock, so give the transaction room
     { maxWait: 10_000, timeout: 15_000 },
   );
-
-  return toOrderResponse(order);
 }
 
 export const orderService = {
-  async checkout(userId: string, { shipping }: CreateOrderInput) {
+  async checkout(
+    userId: string,
+    { shipping }: CreateOrderInput,
+    idempotencyKey?: string,
+  ) {
     for (let attempt = 0; attempt < MAX_TX_ATTEMPTS; attempt++) {
       try {
-        return await placeOrder(userId, shipping);
+        const { order, replayed } = await placeOrder(
+          userId,
+          shipping,
+          idempotencyKey,
+        );
+        return { order: toOrderResponse(order), replayed };
       } catch (err) {
         // P2034: the database rolled us back (deadlock or write conflict). Safe to retry
         if (isPrismaError(err, 'P2034')) continue;
         // P2028: the transaction could not start or ran out of time
         if (isPrismaError(err, 'P2028')) throw busy();
+
+        // Last line of defence: the unique (user, key) rule refused a duplicate
+        if (idempotencyKey && isPrismaError(err, 'P2002')) {
+          const existing = await orderRepository.findByKey(
+            prisma,
+            userId,
+            idempotencyKey,
+          );
+          if (existing) {
+            const { order } = replay(existing, shipping);
+            return { order: toOrderResponse(order), replayed: true };
+          }
+        }
         throw err;
       }
     }

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { orderController } from '../controllers/order.controller';
 import { authenticate } from '../middlewares/auth.middleware';
+import { readIdempotencyKey } from '../middlewares/idempotency.middleware';
 import { validate } from '../middlewares/validate.middleware';
 import { createOrderSchema } from '../schemas/order.schemas';
 
@@ -15,6 +16,11 @@ router.use((_req, res, next) => {
   next();
 });
 
-router.post('/', validate(createOrderSchema), orderController.create);
+router.post(
+  '/',
+  readIdempotencyKey,
+  validate(createOrderSchema),
+  orderController.create,
+);
 
 export default router;
