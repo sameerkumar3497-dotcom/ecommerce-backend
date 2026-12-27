@@ -1,25 +1,37 @@
 import { Router } from 'express';
 import { categoryController } from '../controllers/category.controller';
+import { orderController } from '../controllers/order.controller';
 import { productController } from '../controllers/product.controller';
 import { authenticate } from '../middlewares/auth.middleware';
 import { authorize } from '../middlewares/authorize.middleware';
-import { validate, validateParams } from '../middlewares/validate.middleware';
+import { uploadImage } from '../middlewares/upload.middleware';
+import {
+  validate,
+  validateParams,
+  validateQuery,
+} from '../middlewares/validate.middleware';
 import {
   createCategorySchema,
   updateCategorySchema,
 } from '../schemas/category.schemas';
 import { idParamSchema } from '../schemas/common.schemas';
+import { listAdminOrdersQuerySchema } from '../schemas/orderQuery.schemas';
 import {
   createProductSchema,
   updateProductSchema,
   updateStockSchema,
 } from '../schemas/product.schemas';
-import { uploadImage } from '../middlewares/upload.middleware';
 
 const router = Router();
 
 // Every route in this file needs a logged-in ADMIN
 router.use(authenticate, authorize('ADMIN'));
+
+// Admin responses contain customer and business data: nothing may keep a copy
+router.use((_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  next();
+});
 
 router.get('/ping', (req, res) => {
   res.json({ message: 'Hello admin', userId: req.user?.id });
@@ -71,7 +83,6 @@ router.delete(
   validateParams(idParamSchema),
   productController.remove,
 );
-
 router.put(
   '/products/:id/image',
   validateParams(idParamSchema),
@@ -82,6 +93,18 @@ router.delete(
   '/products/:id/image',
   validateParams(idParamSchema),
   productController.removeImage,
+);
+
+// Orders
+router.get(
+  '/orders',
+  validateQuery(listAdminOrdersQuerySchema),
+  orderController.adminList,
+);
+router.get(
+  '/orders/:id',
+  validateParams(idParamSchema),
+  orderController.adminGet,
 );
 
 export default router;

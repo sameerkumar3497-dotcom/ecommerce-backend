@@ -10,3 +10,9 @@ export const slugParamSchema = z.object({
     .max(200, { error: 'Invalid slug' })
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, { error: 'Invalid slug' }),
 });
+
+// Query values arrive as text, so convert to a number first, then check it
+export const intParam = (name: string) =>
+  z.coerce
+    .number({ error: `${name} must be a number` })
+    .int({ error: `${name} must be a whole number` });

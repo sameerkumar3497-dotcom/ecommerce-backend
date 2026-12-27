@@ -2,8 +2,14 @@ import { Router } from 'express';
 import { orderController } from '../controllers/order.controller';
 import { authenticate } from '../middlewares/auth.middleware';
 import { readIdempotencyKey } from '../middlewares/idempotency.middleware';
-import { validate } from '../middlewares/validate.middleware';
+import {
+  validate,
+  validateParams,
+  validateQuery,
+} from '../middlewares/validate.middleware';
+import { idParamSchema } from '../schemas/common.schemas';
 import { createOrderSchema } from '../schemas/order.schemas';
+import { listMyOrdersQuerySchema } from '../schemas/orderQuery.schemas';
 
 const router = Router();
 
@@ -22,5 +28,11 @@ router.post(
   validate(createOrderSchema),
   orderController.create,
 );
+router.get(
+  '/',
+  validateQuery(listMyOrdersQuerySchema),
+  orderController.listMine,
+);
+router.get('/:id', validateParams(idParamSchema), orderController.getMine);
 
 export default router;

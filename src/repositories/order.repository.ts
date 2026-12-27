@@ -1,6 +1,8 @@
 import { Prisma } from '@prisma/client';
+import type { OrderStatus } from '@prisma/client';
+import { prisma } from '../config/prisma';
 
-// Every function here takes the transaction client "tx", so all of them
+// Checkout functions take the transaction client "tx", so all of them
 // run inside the SAME transaction.
 type Tx = Prisma.TransactionClient;
 
@@ -12,7 +14,61 @@ export type OrderWithItems = Prisma.OrderGetPayload<{
   include: typeof orderInclude;
 }>;
 
+// ----- Shapes for reading -----
+
+// A list needs only a few fields (and the quantities, to count the units)
+const orderListSelect = {
+  id: true,
+  orderNumber: true,
+  status: true,
+  totalPaise: true,
+  createdAt: true,
+  expiresAt: true,
+  items: { select: { quantity: true } },
+} satisfies Prisma.OrderSelect;
+
+const customerSelect = {
+  id: true,
+  name: true,
+  email: true,
+} satisfies Prisma.UserSelect;
+
+const adminOrderListSelect = {
+  ...orderListSelect,
+  user: { select: customerSelect },
+} satisfies Prisma.OrderSelect;
+
+const adminOrderInclude = {
+  ...orderInclude,
+  user: { select: customerSelect },
+} satisfies Prisma.OrderInclude;
+
+export type OrderListRow = Prisma.OrderGetPayload<{
+  select: typeof orderListSelect;
+}>;
+export type AdminOrderListRow = Prisma.OrderGetPayload<{
+  select: typeof adminOrderListSelect;
+}>;
+export type AdminOrderWithItems = Prisma.OrderGetPayload<{
+  include: typeof adminOrderInclude;
+}>;
+
+// Newest first. "id" breaks ties so pages never repeat or skip orders
+const newestFirst: Prisma.OrderOrderByWithRelationInput[] = [
+  { createdAt: 'desc' },
+  { id: 'asc' },
+];
+
+type ListParams = {
+  page: number;
+  limit: number;
+  status?: OrderStatus | undefined;
+  orderNumber?: number | undefined;
+};
+
 export const orderRepository = {
+  // ===== Checkout (runs inside a transaction) =====
+
   // Locks the user's cart row. A second checkout of the same cart must wait for us.
   async lockCart(tx: Tx, userId: string) {
     const rows = await tx.$queryRaw<{ id: string }[]>`
@@ -70,6 +126,63 @@ export const orderRepository = {
     await tx.cart.update({
       where: { id: cartId },
       data: { updatedAt: new Date() },
+    });
+  },
+
+  // ===== Customer reads =====
+
+  // Returns [orders on this page, total number of matching orders]
+  listForUser(userId: string, { page, limit, status }: ListParams) {
+    // The user id is part of the filter: a customer can only ever see their own orders
+    const where: Prisma.OrderWhereInput = {
+      userId,
+      ...(status ? { status } : {}),
+    };
+
+    return prisma.$transaction([
+      prisma.order.findMany({
+        where,
+        select: orderListSelect,
+        orderBy: newestFirst,
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      prisma.order.count({ where }),
+    ]);
+  },
+
+  // Ownership is part of the QUERY, so someone else's order simply "does not exist"
+  findForUser(userId: string, id: string) {
+    return prisma.order.findFirst({
+      where: { id, userId },
+      include: orderInclude,
+    });
+  },
+
+  // ===== Admin reads =====
+
+  adminList({ page, limit, status, orderNumber }: ListParams) {
+    const where: Prisma.OrderWhereInput = {
+      ...(status ? { status } : {}),
+      ...(orderNumber !== undefined ? { orderNumber } : {}),
+    };
+
+    return prisma.$transaction([
+      prisma.order.findMany({
+        where,
+        select: adminOrderListSelect,
+        orderBy: newestFirst,
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      prisma.order.count({ where }),
+    ]);
+  },
+
+  adminFindById(id: string) {
+    return prisma.order.findUnique({
+      where: { id },
+      include: adminOrderInclude,
     });
   },
 };

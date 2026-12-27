@@ -4,12 +4,26 @@ import {
   SHIPPING_FEE_PAISE,
 } from '../config/limits';
 import { prisma } from '../config/prisma';
-import { toOrderResponse } from '../mappers/order.mapper';
+import {
+  toAdminOrderDetail,
+  toAdminOrderListItem,
+  toOrderListItem,
+  toOrderResponse,
+} from '../mappers/order.mapper';
 import { orderRepository } from '../repositories/order.repository';
 import type { OrderWithItems } from '../repositories/order.repository';
 import type { CreateOrderInput } from '../schemas/order.schemas';
-import { ConflictError, ServiceUnavailableError } from '../utils/AppError';
+import type {
+  ListAdminOrdersQuery,
+  ListMyOrdersQuery,
+} from '../schemas/orderQuery.schemas';
+import {
+  ConflictError,
+  NotFoundError,
+  ServiceUnavailableError,
+} from '../utils/AppError';
 import { isPrismaError } from '../utils/prismaErrors';
+import { buildPagination } from '../utils/pagination';
 
 type Shipping = CreateOrderInput['shipping'];
 type Placed = { order: OrderWithItems; replayed: boolean };
@@ -193,5 +207,42 @@ export const orderService = {
       }
     }
     throw busy();
+  },
+
+  // ----- Customer -----
+
+  async listMine(userId: string, query: ListMyOrdersQuery) {
+    const [rows, total] = await orderRepository.listForUser(userId, query);
+    return {
+      orders: rows.map(toOrderListItem),
+      pagination: buildPagination(total, query.page, query.limit),
+    };
+  },
+
+  // Someone else's order gets exactly the same answer as an order that does not exist
+  async getMine(userId: string, id: string) {
+    const order = await orderRepository.findForUser(userId, id);
+    if (!order) {
+      throw new NotFoundError('Order not found');
+    }
+    return toOrderResponse(order);
+  },
+
+  // ----- Admin -----
+
+  async adminList(query: ListAdminOrdersQuery) {
+    const [rows, total] = await orderRepository.adminList(query);
+    return {
+      orders: rows.map(toAdminOrderListItem),
+      pagination: buildPagination(total, query.page, query.limit),
+    };
+  },
+
+  async adminGet(id: string) {
+    const order = await orderRepository.adminFindById(id);
+    if (!order) {
+      throw new NotFoundError('Order not found');
+    }
+    return toAdminOrderDetail(order);
   },
 };

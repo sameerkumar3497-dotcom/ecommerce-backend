@@ -1,5 +1,11 @@
-import type { OrderWithItems } from '../repositories/order.repository';
+import type {
+  AdminOrderListRow,
+  AdminOrderWithItems,
+  OrderListRow,
+  OrderWithItems,
+} from '../repositories/order.repository';
 
+// The full order: used by checkout, "my order" and the admin detail
 export function toOrderResponse(order: OrderWithItems) {
   return {
     id: order.id,
@@ -32,4 +38,26 @@ export function toOrderResponse(order: OrderWithItems) {
     deliveredAt: order.deliveredAt,
     cancelledAt: order.cancelledAt,
   };
+}
+
+// One row of an order list: no address, no item details
+export function toOrderListItem(order: OrderListRow) {
+  return {
+    id: order.id,
+    orderNumber: order.orderNumber,
+    status: order.status,
+    totalPaise: order.totalPaise,
+    lineCount: order.items.length,
+    itemCount: order.items.reduce((sum, item) => sum + item.quantity, 0),
+    createdAt: order.createdAt,
+    expiresAt: order.expiresAt,
+  };
+}
+
+export function toAdminOrderListItem(order: AdminOrderListRow) {
+  return { ...toOrderListItem(order), customer: order.user };
+}
+
+export function toAdminOrderDetail(order: AdminOrderWithItems) {
+  return { ...toOrderResponse(order), customer: order.user };
 }
