@@ -15,6 +15,11 @@ Built with Node.js, Express, TypeScript, PostgreSQL, Prisma and Redis.
 - Shopping cart per user, with stock and quantity limits checked on every change
 - The cart always shows current prices and flags items that are no longer available
 - Guest cart merge after login (idempotent, quantities capped, unavailable items skipped)
+- Checkout in a single database transaction: stock rows are locked, prices and the address are copied into the order, and the cart is emptied
+- No overselling: tested with 50 simultaneous buyers for the last item
+- Idempotency keys, so a retried checkout returns the original order
+- Order history for customers (only their own) and order management for admins
+- Order status flow with a transition table, cancellation that returns the stock exactly once
 - Stock tracked in a separate inventory table
 - Request validation with Zod
 - Centralized error handling with custom error classes
@@ -83,7 +88,9 @@ The API runs at `http://localhost:3000`. Check `http://localhost:3000/health`.
 | `npm run seed:admin` | Create (or promote) the admin from `.env` |
 | `npm run seed:sample` | Create 3 categories and 24 sample products (safe to repeat) |
 | `npm run smoke` | Run the end-to-end smoke test (server must be running) |
-| `npm run smoke:clean` | Delete the data created by the smoke test |
+| `npm run smoke:clean` | Delete the data created by the smoke and concurrency tests |
+| `npm run test:concurrency` | Race test: 50 buyers check out the last item at the same moment (`-- limited-stock`, `-- two-products` and a buyer count are optional) |
+| `npm run dev:mark-paid -- <orderId>` | Development only: marks an order as `PAID` until real payments exist |
 
 ## Environment variables
 
@@ -125,6 +132,10 @@ The API runs at `http://localhost:3000`. Check `http://localhost:3000/health`.
 | DELETE | `/cart/items/:productId` | Remove a product from the cart |
 | DELETE | `/cart` | Empty the cart |
 | POST | `/cart/merge` | Merge a guest cart after login |
+| POST | `/orders` | Place an order from your cart (optional `Idempotency-Key` header) |
+| GET | `/orders` | Your orders, newest first (`page`, `limit`, `status`) |
+| GET | `/orders/:id` | One of your orders |
+| POST | `/orders/:id/cancel` | Cancel your order while it is still `PENDING`. The stock goes back |
 
 ### Admin only
 
@@ -141,6 +152,9 @@ The API runs at `http://localhost:3000`. Check `http://localhost:3000/health`.
 | DELETE | `/admin/products/:id` | Deactivate a product (soft delete) |
 | PUT | `/admin/products/:id/image` | Upload or replace the image (form field `image`) |
 | DELETE | `/admin/products/:id/image` | Remove the image |
+| GET | `/admin/orders` | All orders (`page`, `limit`, `status`, `orderNumber`) |
+| GET | `/admin/orders/:id` | Any order, including the customer |
+| PATCH | `/admin/orders/:id/status` | Move a `PAID` order to `SHIPPED`, then to `DELIVERED` |
 
 Protected routes need this header:
 
@@ -249,6 +263,41 @@ The response has the updated `cart` and a `merge` report with `merged`, `adjuste
 were capped) and `skipped` (products that are unknown, out of stock, or did not fit). Merging
 keeps the **larger** quantity, so repeating the request is safe.
 
+### Placing an order
+
+Fill the cart first, then check out with a shipping address. The client never sends prices:
+everything comes from the server-side cart.
+
+```bash
+curl -X POST http://localhost:3000/orders \
+  -H "Authorization: Bearer <access token>" \
+  -H "Idempotency-Key: <a random string, one per checkout attempt>" \
+  -H "Content-Type: application/json" \
+  -d '{"shipping":{"name":"Test Buyer","phone":"9876543210","line1":"12 Test Street","city":"Test City","state":"Test State","postalCode":"110001"}}'
+```
+
+- `201` with the order (status `PENDING`, amounts in paise, and the price and address copied from checkout time).
+- `409` with a `details` list when something in the cart is unavailable (`PRODUCT_UNAVAILABLE`, `OUT_OF_STOCK` or `NOT_ENOUGH_STOCK`). Nothing is changed in that case.
+- Repeating the request with the **same** `Idempotency-Key` returns the original order (`200` and the header `Idempotent-Replayed: true`). Use a new key for a new order.
+- An unpaid order holds its stock for 15 minutes (`expiresAt`). Cancelling returns the stock.
+
+Order statuses: `PENDING` -> `PAID` -> `SHIPPED` -> `DELIVERED`, or `CANCELLED` from `PENDING`.
+Orders become `PAID` through payments (coming in Week 7).
+
+### How checkout stays correct
+
+Checkout runs in one PostgreSQL transaction:
+
+1. Lock the user's cart row (a double click waits for the first request).
+2. Return the existing order if the `Idempotency-Key` was already used.
+3. Lock the stock rows with `SELECT ... FOR UPDATE`, always in the same order (no deadlocks).
+4. Re-check every line using the locked values, and report all problems together.
+5. Subtract the stock, create the order and its items (a snapshot of names and prices), and empty the cart.
+
+If any step fails, everything is rolled back. `npm run test:concurrency` proves it with 50 simultaneous
+buyers: exactly one wins, the stock never goes negative, and the units sold equal the units taken from stock.
+Database `CHECK` constraints are a second safety net (no negative stock, and `total = subtotal + shipping`).
+
 ### Errors
 
 Every error has the same shape:
@@ -269,7 +318,7 @@ Every error has the same shape:
 | 413 | Uploaded file too large |
 | 415 | Unsupported file type |
 | 500 | Unexpected server error (details are only in the server logs) |
-| 502, 503 | Image storage failed, or is not configured |
+| 502, 503 | Image storage failed or is not configured, or the shop is too busy (try again) |
 
 ## Project structure
 
@@ -308,6 +357,14 @@ scripts/         smoke test
 - **Idempotent operations:** removing, setting a quantity and merging can be repeated safely, which makes retries harmless.
 - **No IDs for other users:** the cart is found from the access token, so there is nothing to tamper with in the URL.
 - **Private responses:** cart responses are sent with `Cache-Control: private, no-store`.
+- **Orders are snapshots:** product names, prices and the address are copied into the order, so later changes never rewrite history.
+- **Orders are never deleted:** they are cancelled. `Restrict` rules stop users and products that have orders from being removed.
+- **Stock is taken at checkout and returned on cancel:** unpaid orders expire, so nobody can hold stock forever.
+- **Pessimistic locking with a fixed lock order:** `SELECT ... FOR UPDATE` on the cart, then the stock rows ordered by product id.
+- **Idempotent writes:** checkout (with a key), cancel, ship and deliver can all be repeated safely.
+- **A transition table** is the single place that says which status may follow which.
+- **Ownership lives in the query:** `WHERE id = ? AND user_id = ?`, and someone else's order answers `404`, the same as a missing one.
+- **Invariants over spot checks:** the race tests verify that the books balance, not just that nothing crashed.
 
 ## Roadmap
 
@@ -316,7 +373,7 @@ scripts/         smoke test
 - [x] Week 3: roles, validation, error handling, logging
 - [x] Week 4: products, categories, browsing, images
 - [x] Week 5: shopping cart
-- [ ] Week 6: orders and concurrency
+- [x] Week 6: orders and concurrency
 - [ ] Week 7: payments
 - [ ] Week 8: Redis caching and rate limiting
 - [ ] Week 9: background jobs
