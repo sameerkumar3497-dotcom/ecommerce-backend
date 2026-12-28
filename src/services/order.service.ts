@@ -1,3 +1,4 @@
+import type { OrderStatus } from '@prisma/client';
 import {
   MAX_ORDER_TOTAL_PAISE,
   ORDER_EXPIRY_MINUTES,
@@ -22,10 +23,9 @@ import {
   NotFoundError,
   ServiceUnavailableError,
 } from '../utils/AppError';
-import { isPrismaError } from '../utils/prismaErrors';
-import { buildPagination } from '../utils/pagination';
-import type { OrderStatus } from '@prisma/client';
 import { CANCELLABLE_BY_CUSTOMER, sourcesOf } from '../utils/orderStatus';
+import { buildPagination } from '../utils/pagination';
+import { isPrismaError } from '../utils/prismaErrors';
 
 type Shipping = CreateOrderInput['shipping'];
 type Placed = { order: OrderWithItems; replayed: boolean };
@@ -40,6 +40,20 @@ type CartProblem = {
 const MAX_TX_ATTEMPTS = 3;
 const busy = () =>
   new ServiceUnavailableError('The shop is busy, please try again');
+
+// Runs transactional work again if the database rolled it back (deadlock or write conflict)
+async function withTxRetries<T>(work: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; attempt < MAX_TX_ATTEMPTS; attempt++) {
+    try {
+      return await work();
+    } catch (err) {
+      if (isPrismaError(err, 'P2034')) continue;
+      if (isPrismaError(err, 'P2028')) throw busy();
+      throw err;
+    }
+  }
+  throw busy();
+}
 
 // The same key must always mean the same request
 function replay(existing: OrderWithItems, shipping: Shipping): Placed {
@@ -173,20 +187,6 @@ async function placeOrder(
   );
 }
 
-// Runs transactional work again if the database rolled it back (deadlock or write conflict)
-async function withTxRetries<T>(work: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; attempt < MAX_TX_ATTEMPTS; attempt++) {
-    try {
-      return await work();
-    } catch (err) {
-      if (isPrismaError(err, 'P2034')) continue;
-      if (isPrismaError(err, 'P2028')) throw busy();
-      throw err;
-    }
-  }
-  throw busy();
-}
-
 // Cancels a PENDING order and puts its stock back, all in ONE transaction.
 // The Week 9 "expired orders" job will reuse this by calling it without an owner.
 async function cancelOrder(
@@ -246,36 +246,26 @@ export const orderService = {
     { shipping }: CreateOrderInput,
     idempotencyKey?: string,
   ) {
-    for (let attempt = 0; attempt < MAX_TX_ATTEMPTS; attempt++) {
-      try {
-        const { order, replayed } = await placeOrder(
+    try {
+      const { order, replayed } = await withTxRetries(() =>
+        placeOrder(userId, shipping, idempotencyKey),
+      );
+      return { order: toOrderResponse(order), replayed };
+    } catch (err) {
+      // Last line of defence: the unique (user, key) rule refused a duplicate
+      if (idempotencyKey && isPrismaError(err, 'P2002')) {
+        const existing = await orderRepository.findByKey(
+          prisma,
           userId,
-          shipping,
           idempotencyKey,
         );
-        return { order: toOrderResponse(order), replayed };
-      } catch (err) {
-        // P2034: the database rolled us back (deadlock or write conflict). Safe to retry
-        if (isPrismaError(err, 'P2034')) continue;
-        // P2028: the transaction could not start or ran out of time
-        if (isPrismaError(err, 'P2028')) throw busy();
-
-        // Last line of defence: the unique (user, key) rule refused a duplicate
-        if (idempotencyKey && isPrismaError(err, 'P2002')) {
-          const existing = await orderRepository.findByKey(
-            prisma,
-            userId,
-            idempotencyKey,
-          );
-          if (existing) {
-            const { order } = replay(existing, shipping);
-            return { order: toOrderResponse(order), replayed: true };
-          }
+        if (existing) {
+          const { order } = replay(existing, shipping);
+          return { order: toOrderResponse(order), replayed: true };
         }
-        throw err;
       }
+      throw err;
     }
-    throw busy();
   },
 
   // ----- Customer -----
@@ -297,6 +287,11 @@ export const orderService = {
     return toOrderResponse(order);
   },
 
+  async cancelMine(userId: string, id: string) {
+    const order = await withTxRetries(() => cancelOrder(id, userId));
+    return toOrderResponse(order);
+  },
+
   // ----- Admin -----
 
   async adminList(query: ListAdminOrdersQuery) {
@@ -307,17 +302,8 @@ export const orderService = {
     };
   },
 
-  async adminGet(id: string) {
-    const order = await orderRepository.adminFindById(id);
-    if (!order) {
-      throw new NotFoundError('Order not found');
-    }
-    return toAdminOrderDetail(order);
-  },
-
-  async cancelMine(userId: string, id: string) {
-    const order = await withTxRetries(() => cancelOrder(id, userId));
-    return toOrderResponse(order);
+  adminGet(id: string) {
+    return loadAdminOrder(id);
   },
 
   // Ship or deliver. One conditional UPDATE decides, so parallel requests cannot both "win"

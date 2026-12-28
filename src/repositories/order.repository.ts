@@ -2,7 +2,7 @@ import { Prisma } from '@prisma/client';
 import type { OrderStatus } from '@prisma/client';
 import { prisma } from '../config/prisma';
 
-// Checkout functions take the transaction client "tx", so all of them
+// Checkout and cancel functions take the transaction client "tx", so all of them
 // run inside the SAME transaction.
 type Tx = Prisma.TransactionClient;
 
@@ -90,7 +90,7 @@ export const orderRepository = {
 
   // Locks the stock rows of the given products, ALWAYS in the same order (by product_id),
   // so two checkouts can never wait for each other in a circle (a deadlock).
-  // The numbers returned are the up-to-date ones: if another checkout held a lock,
+  // The numbers returned are the up-to-date ones: if another transaction held a lock,
   // we waited for it and now see its result.
   lockStock(tx: Tx, productIds: string[]) {
     return tx.$queryRaw<{ product_id: string; quantity: number }[]>`
@@ -127,6 +127,65 @@ export const orderRepository = {
       where: { id: cartId },
       data: { updatedAt: new Date() },
     });
+  },
+
+  // ===== Cancelling and status changes =====
+
+  // Locks one order row, so two cancellations of the same order run one after the other.
+  // With a userId, someone else's order simply does not exist for us.
+  async lockOrder(tx: Tx, id: string, userId?: string) {
+    const ownerFilter = userId
+      ? Prisma.sql`AND user_id = ${userId}`
+      : Prisma.empty;
+    const rows = await tx.$queryRaw<{ id: string; status: OrderStatus }[]>`
+      SELECT id, status FROM orders WHERE id = ${id} ${ownerFilter} FOR UPDATE`;
+    return rows[0] ?? null;
+  },
+
+  findWithItems(tx: Tx, id: string) {
+    return tx.order.findUniqueOrThrow({ where: { id }, include: orderInclude });
+  },
+
+  findOrderItems(tx: Tx, orderId: string) {
+    return tx.orderItem.findMany({
+      where: { orderId },
+      orderBy: { productId: 'asc' },
+      select: { productId: true, quantity: true },
+    });
+  },
+
+  // The stock rows are already locked by us, so a plain increment is safe
+  incrementStock(tx: Tx, productId: string, quantity: number) {
+    return tx.inventory.update({
+      where: { productId },
+      data: { quantity: { increment: quantity } },
+    });
+  },
+
+  cancel(tx: Tx, id: string) {
+    return tx.order.update({
+      where: { id },
+      data: { status: 'CANCELLED', cancelledAt: new Date() },
+      include: orderInclude,
+    });
+  },
+
+  // Compare-and-set: changes the order only if it is still in one of the expected states.
+  // Returns true if THIS call made the change.
+  async transition(
+    id: string,
+    from: OrderStatus[],
+    data: Prisma.OrderUncheckedUpdateManyInput,
+  ): Promise<boolean> {
+    const { count } = await prisma.order.updateMany({
+      where: { id, status: { in: from } },
+      data,
+    });
+    return count === 1;
+  },
+
+  findStatus(id: string) {
+    return prisma.order.findUnique({ where: { id }, select: { status: true } });
   },
 
   // ===== Customer reads =====
