@@ -13,7 +13,8 @@
     "smoke": "bash scripts/smoke-test.sh",
     "seed:sample": "tsx src/scripts/seedSample.ts",
     "test:concurrency": "tsx src/scripts/concurrencyTest.ts",
-    "smoke:clean": "docker compose exec -T postgres psql -U app -d ecommerce -c \"DELETE FROM products WHERE slug LIKE 'smoke-%'; DELETE FROM categories WHERE slug LIKE 'smoke-%'; DELETE FROM users WHERE email LIKE 'smoke%@example.com';\""
+    "smoke:clean": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U app -d ecommerce < scripts/smoke-clean.sql",
+    "dev:mark-paid": "tsx src/scripts/markPaid.ts"
   },
   "author": "",
   "license": "ISC",

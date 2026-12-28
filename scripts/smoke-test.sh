@@ -28,6 +28,17 @@ request() {
   RESPONSE="${out%$'\n'*}"
 }
 
+# Like request, but also sends an Idempotency-Key header.
+# Usage: request_key METHOD PATH BODY ACCESS_TOKEN KEY
+request_key() {
+  local method="$1" path="$2" body="$3" token="$4" key="$5"
+  local out
+  out=$(curl -s -X "$method" "$BASE_URL$path" -H "Content-Type: application/json" \
+    -H "Authorization: Bearer $token" -H "Idempotency-Key: $key" -d "$body" -w $'\n%{http_code}')
+  STATUS="${out##*$'\n'}"
+  RESPONSE="${out%$'\n'*}"
+}
+
 # Compares the last STATUS with what we expect.
 check() {
   if [ "$STATUS" = "$2" ]; then
@@ -422,6 +433,286 @@ if [ -n "$ADMIN_ACCESS" ]; then
   done
 else
   echo "SKIP  cart tests (they need the admin account, run: npm run seed:admin)"
+fi
+
+# --- Orders (needs the admin account to create test products) ---
+if [ -n "$ADMIN_ACCESS" ]; then
+  OSTAMP=$(date +%s)
+  NO_SUCH_ID="00000000-0000-4000-8000-000000000000"
+  SHIPPING='{"name":"Smoke Buyer","phone":"9876543210","line1":"12 Test Street","city":"Test City","state":"Test State","postalCode":"110001"}'
+  ORDER_BODY="{\"shipping\":$SHIPPING}"
+  ORDER_BODY2='{"shipping":{"name":"Smoke Buyer","phone":"9876543210","line1":"99 Other Road","city":"Test City","state":"Test State","postalCode":"110001"}}'
+
+  # Test data: a category and four products (A: 5 in stock, B: 3, C: 1, D: 50)
+  request POST /admin/categories "{\"name\":\"Smoke Order Cat $OSTAMP\"}" "$ADMIN_ACCESS"
+  check "orders setup: category" 201
+  OCAT_ID=$(echo "$RESPONSE" | get_field category.id)
+  request POST /admin/products "$(product_json "Smoke Order A $OSTAMP" 50000 "$OCAT_ID" 5)" "$ADMIN_ACCESS"
+  check "orders setup: product A" 201
+  OA=$(echo "$RESPONSE" | get_field product.id)
+  request POST /admin/products "$(product_json "Smoke Order B $OSTAMP" 30000 "$OCAT_ID" 3)" "$ADMIN_ACCESS"
+  check "orders setup: product B" 201
+  OB=$(echo "$RESPONSE" | get_field product.id)
+  request POST /admin/products "$(product_json "Smoke Order C $OSTAMP" 10000 "$OCAT_ID" 1)" "$ADMIN_ACCESS"
+  check "orders setup: product C (the last item)" 201
+  OC=$(echo "$RESPONSE" | get_field product.id)
+  request POST /admin/products "$(product_json "Smoke Order D $OSTAMP" 20000 "$OCAT_ID" 50)" "$ADMIN_ACCESS"
+  check "orders setup: product D (plenty of stock)" 201
+  OD=$(echo "$RESPONSE" | get_field product.id)
+  request DELETE /cart "" "$ACCESS"
+  check "orders setup: empty customer 1's cart" 200
+  request DELETE /cart "" "$ACCESS2"
+  check "orders setup: empty customer 2's cart" 200
+
+  # Access rules
+  request POST /orders "$ORDER_BODY"
+  check "orders: checkout without a token" 401
+  request GET /orders
+  check "orders: list without a token" 401
+  request POST "/orders/$NO_SUCH_ID/cancel"
+  check "orders: cancel without a token" 401
+  request GET /admin/orders "" "$ACCESS"
+  check "orders: a customer cannot list all orders" 403
+  request PATCH "/admin/orders/$NO_SUCH_ID/status" '{"status":"SHIPPED"}' "$ACCESS"
+  check "orders: a customer cannot change a status" 403
+
+  # Validation
+  request POST /orders "$ORDER_BODY" "$ACCESS"
+  check "checkout: an empty cart is refused" 409
+  request POST /orders '{}' "$ACCESS"
+  check "checkout: a missing address is rejected" 400
+  request POST /orders '{"shipping":{"name":"X","phone":"12345","line1":"A","city":"B","state":"C","postalCode":"110001"}}' "$ACCESS"
+  check "checkout: a bad phone number is rejected" 400
+  request_key POST /orders "$ORDER_BODY" "$ACCESS" "short"
+  check "checkout: a too-short Idempotency-Key is rejected" 400
+
+  # The happy path: A x2 and B x1 = 2 x 50000 + 30000
+  request POST /cart/items "$(cart_item_json "$OA" 2)" "$ACCESS"
+  check "checkout setup: add product A x2" 200
+  request POST /cart/items "$(cart_item_json "$OB" 1)" "$ACCESS"
+  check "checkout setup: add product B x1" 200
+  KEY1="smoke-key-$OSTAMP-one"
+  request_key POST /orders "$ORDER_BODY" "$ACCESS" "$KEY1"
+  check "checkout: place an order" 201
+  check_contains "checkout: the order starts as PENDING" '"status":"PENDING"'
+  check_contains "checkout: the subtotal is the sum of the lines" '"subtotalPaise":130000'
+  check_contains "checkout: the total includes shipping" '"totalPaise":130000'
+  check_not_contains "checkout: hides the idempotency key" 'idempotencyKey'
+  check_not_contains "checkout: hides the user id" '"userId"'
+  ORDER1=$(echo "$RESPONSE" | get_field order.id)
+  request GET "/admin/products/$OA" "" "$ADMIN_ACCESS"
+  check_contains "checkout: the stock of A went down (5 - 2)" '"stock":3'
+  request GET "/admin/products/$OB" "" "$ADMIN_ACCESS"
+  check_contains "checkout: the stock of B went down (3 - 1)" '"stock":2'
+  request GET /cart "" "$ACCESS"
+  check_contains "checkout: the cart is empty afterwards" '"items":\[\]'
+
+  # Idempotency: a retry returns the original order
+  request_key POST /orders "$ORDER_BODY" "$ACCESS" "$KEY1"
+  check "idempotency: repeating the request returns the original order" 200
+  REPLAY_ID=$(echo "$RESPONSE" | get_field order.id)
+  check_equals "idempotency: it is the same order" "$ORDER1" "$REPLAY_ID"
+  request GET "/admin/products/$OA" "" "$ADMIN_ACCESS"
+  check_contains "idempotency: the stock was not taken twice" '"stock":3'
+  request_key POST /orders "$ORDER_BODY2" "$ACCESS" "$KEY1"
+  check "idempotency: the same key with another address is refused" 409
+
+  # The price snapshot
+  request PATCH "/admin/products/$OA" '{"pricePaise":99900}' "$ADMIN_ACCESS"
+  check "snapshot: the admin changes a price afterwards" 200
+  request GET "/orders/$ORDER1" "" "$ACCESS"
+  check "orders: the owner can read the order" 200
+  check_contains "snapshot: the order keeps the price from checkout" '"unitPricePaise":50000'
+  check_contains "orders: the detail includes the address" '"line1":"12 Test Street"'
+
+  # Ownership: someone else's order looks like it does not exist
+  request GET "/orders/$ORDER1" "" "$ACCESS2"
+  check "ownership: another customer cannot read the order" 404
+  request GET "/orders/$NO_SUCH_ID" "" "$ACCESS2"
+  check "ownership: an unknown order gives the same answer" 404
+  request POST "/orders/$ORDER1/cancel" "" "$ACCESS2"
+  check "ownership: another customer cannot cancel it" 404
+  request GET /orders "" "$ACCESS2"
+  check_contains "ownership: the other customer's list is empty" '"orders":\[\]'
+  request GET "/orders/abc" "" "$ACCESS"
+  check "orders: an invalid id is rejected" 400
+
+  # Listing and filters
+  request GET /orders "" "$ACCESS"
+  check "orders: list my orders" 200
+  check_contains "orders: there is one order so far" '"total":1'
+  check_contains "orders: a list item counts the lines" '"lineCount":2'
+  check_contains "orders: a list item counts the units" '"itemCount":3'
+  check_not_contains "orders: lists do not carry the address" '"line1"'
+  request GET "/orders?status=PENDING" "" "$ACCESS"
+  check_contains "orders: filter by status" '"total":1'
+  request GET "/orders?status=SHIPPED" "" "$ACCESS"
+  check_contains "orders: a filter can find nothing" '"orders":\[\]'
+  request GET "/orders?status=BOGUS" "" "$ACCESS"
+  check "orders: an unknown status is rejected" 400
+  request GET "/orders?page=0" "" "$ACCESS"
+  check "orders: page=0 is rejected" 400
+
+  # Problems at checkout are reported, and nothing changes
+  request POST /cart/items "$(cart_item_json "$OB" 2)" "$ACCESS2"
+  check "problems setup: customer 2 adds B x2 (2 in stock)" 200
+  request PATCH "/admin/products/$OB/stock" '{"quantity":1}' "$ADMIN_ACCESS"
+  check "problems setup: the stock drops to 1" 200
+  request POST /orders "$ORDER_BODY" "$ACCESS2"
+  check "problems: checkout is refused when the stock is short" 409
+  check_contains "problems: the problem is reported" 'NOT_ENOUGH_STOCK'
+  request GET "/admin/products/$OB" "" "$ADMIN_ACCESS"
+  check_contains "problems: a refused checkout takes no stock" '"stock":1'
+  request GET /cart "" "$ACCESS2"
+  check_contains "problems: a refused checkout keeps the cart" '"quantity":2'
+  request PATCH "/cart/items/$OB" '{"quantity":1}' "$ACCESS2"
+  check "problems: lowering the quantity fixes it" 200
+  request POST /orders "$ORDER_BODY" "$ACCESS2"
+  check "problems: checkout now works" 201
+  request GET "/admin/products/$OB" "" "$ADMIN_ACCESS"
+  check_contains "problems: the last unit of B is gone" '"stock":0'
+
+  # The last item, two buyers at the same moment: exactly one may win
+  request POST /cart/items "$(cart_item_json "$OC" 1)" "$ACCESS"
+  check "last item: customer 1 adds the only unit" 200
+  request POST /cart/items "$(cart_item_json "$OC" 1)" "$ACCESS2"
+  check "last item: customer 2 adds the same unit" 200
+  LAST=$( ( for TOKEN_UNDER_TEST in "$ACCESS" "$ACCESS2"; do
+      curl -s -o /dev/null -w "%{http_code}\n" -X POST "$BASE_URL/orders" \
+        -H "Authorization: Bearer $TOKEN_UNDER_TEST" -H "Content-Type: application/json" \
+        -d "$ORDER_BODY" &
+    done; wait ) | sort | tr '\n' ' ' | sed 's/ $//' )
+  check_equals "last item: exactly one of two simultaneous buyers wins" "201 409" "$LAST"
+  request GET "/admin/products/$OC" "" "$ADMIN_ACCESS"
+  check_contains "last item: the stock is 0 (never negative)" '"stock":0'
+  request DELETE /cart "" "$ACCESS"
+  check "last item: empty customer 1's cart" 200
+  request DELETE /cart "" "$ACCESS2"
+  check "last item: empty customer 2's cart" 200
+
+  # A double click: ten simultaneous checkouts of ONE cart create ONE order
+  request POST /cart/items "$(cart_item_json "$OD" 2)" "$ACCESS"
+  check "double click setup: add product D x2" 200
+  DBL=$( for i in $(seq 1 10); do
+      curl -s -o /dev/null -w "%{http_code}\n" -X POST "$BASE_URL/orders" \
+        -H "Authorization: Bearer $ACCESS" -H "Content-Type: application/json" -d "$ORDER_BODY" &
+    done; wait )
+  check_equals "double click: one order is created" 1 "$(echo "$DBL" | grep -c '^201$')"
+  check_equals "double click: the other nine are refused" 9 "$(echo "$DBL" | grep -c '^409$')"
+  request GET "/admin/products/$OD" "" "$ADMIN_ACCESS"
+  check_contains "double click: the stock was taken once (50 - 2)" '"stock":48'
+  request GET "/orders?limit=1" "" "$ACCESS"
+  DBL_ORDER=$(echo "$RESPONSE" | get_field orders.0.id)
+
+  # Same Idempotency-Key, ten parallel requests: one order, nine replays
+  request POST /cart/items "$(cart_item_json "$OD" 1)" "$ACCESS"
+  check "same-key setup: add product D x1" 200
+  PKEY="smoke-parallel-$OSTAMP"
+  PAR=$( for i in $(seq 1 10); do
+      curl -s -o /dev/null -w "%{http_code}\n" -X POST "$BASE_URL/orders" \
+        -H "Authorization: Bearer $ACCESS" -H "Content-Type: application/json" \
+        -H "Idempotency-Key: $PKEY" -d "$ORDER_BODY" &
+    done; wait )
+  check_equals "same key: one order is created" 1 "$(echo "$PAR" | grep -c '^201$')"
+  check_equals "same key: the other nine get the original order" 9 "$(echo "$PAR" | grep -c '^200$')"
+  request GET "/admin/products/$OD" "" "$ADMIN_ACCESS"
+  check_contains "same key: the stock was taken once (48 - 1)" '"stock":47'
+
+  # Cancelling: ten simultaneous cancels give the stock back exactly once
+  CAN=$( for i in $(seq 1 10); do
+      curl -s -o /dev/null -w "%{http_code}\n" -X POST "$BASE_URL/orders/$DBL_ORDER/cancel" \
+        -H "Authorization: Bearer $ACCESS" &
+    done; wait )
+  check_equals "cancel: ten simultaneous cancels all succeed" 10 "$(echo "$CAN" | grep -c '^200$')"
+  request GET "/admin/products/$OD" "" "$ADMIN_ACCESS"
+  check_contains "cancel: the stock came back exactly once (47 + 2)" '"stock":49'
+  request POST "/orders/$DBL_ORDER/cancel" "" "$ACCESS"
+  check "cancel: cancelling again is harmless" 200
+  check_contains "cancel: the order is CANCELLED" '"status":"CANCELLED"'
+  request GET "/admin/products/$OD" "" "$ADMIN_ACCESS"
+  check_contains "cancel: the repeat did not change the stock" '"stock":49'
+  request PATCH "/admin/orders/$DBL_ORDER/status" '{"status":"SHIPPED"}' "$ADMIN_ACCESS"
+  check "cancel: a cancelled order cannot be shipped" 409
+
+  # The status flow: PENDING -> PAID (dev script) -> SHIPPED -> DELIVERED
+  request POST /cart/items "$(cart_item_json "$OD" 1)" "$ACCESS"
+  check "status flow setup: add product D x1" 200
+  request POST /orders "$ORDER_BODY" "$ACCESS"
+  check "status flow setup: place an order" 201
+  FLOW=$(echo "$RESPONSE" | get_field order.id)
+  FLOW_NO=$(echo "$RESPONSE" | get_field order.orderNumber)
+  request PATCH "/admin/orders/$FLOW/status" '{"status":"SHIPPED"}' "$ADMIN_ACCESS"
+  check "status flow: an unpaid order cannot be shipped" 409
+  npm run --silent dev:mark-paid -- "$FLOW" > /dev/null 2>&1
+  request GET "/orders/$FLOW" "" "$ACCESS"
+  check_contains "status flow: the order is now PAID (dev script)" '"status":"PAID"'
+  request POST "/orders/$FLOW/cancel" "" "$ACCESS"
+  check "status flow: a paid order cannot be cancelled by the customer" 409
+  request PATCH "/admin/orders/$FLOW/status" '{"status":"DELIVERED"}' "$ADMIN_ACCESS"
+  check "status flow: an order cannot skip shipping" 409
+  request PATCH "/admin/orders/$FLOW/status" '{"status":"PAID"}' "$ADMIN_ACCESS"
+  check "status flow: an admin cannot set PAID" 400
+  request PATCH "/admin/orders/$FLOW/status" '{"status":"CANCELLED"}' "$ADMIN_ACCESS"
+  check "status flow: an admin cannot cancel through this endpoint" 400
+  request PATCH "/admin/orders/$FLOW/status" '{"status":"SHIPPED"}' "$ADMIN_ACCESS"
+  check "status flow: ship the order" 200
+  check_contains "status flow: it is SHIPPED" '"status":"SHIPPED"'
+  request PATCH "/admin/orders/$FLOW/status" '{"status":"SHIPPED"}' "$ADMIN_ACCESS"
+  check "status flow: shipping again is harmless" 200
+  request PATCH "/admin/orders/$FLOW/status" '{"status":"DELIVERED"}' "$ADMIN_ACCESS"
+  check "status flow: deliver the order" 200
+  check_contains "status flow: it is DELIVERED" '"status":"DELIVERED"'
+  request PATCH "/admin/orders/$FLOW/status" '{"status":"DELIVERED"}' "$ADMIN_ACCESS"
+  check "status flow: delivering again is harmless" 200
+  request PATCH "/admin/orders/$FLOW/status" '{"status":"SHIPPED"}' "$ADMIN_ACCESS"
+  check "status flow: a delivered order cannot go back" 409
+  request POST "/orders/$FLOW/cancel" "" "$ACCESS"
+  check "status flow: a delivered order cannot be cancelled" 409
+  request PATCH "/admin/orders/$NO_SUCH_ID/status" '{"status":"SHIPPED"}' "$ADMIN_ACCESS"
+  check "status flow: an unknown order" 404
+  request PATCH "/admin/orders/abc/status" '{"status":"SHIPPED"}' "$ADMIN_ACCESS"
+  check "status flow: an invalid id" 400
+
+  # The admin's view
+  request GET "/admin/orders?orderNumber=$FLOW_NO" "" "$ADMIN_ACCESS"
+  check "admin: find an order by its number" 200
+  check_contains "admin: exactly one match" '"total":1'
+  check_contains "admin: the list shows the customer" '"customer"'
+  request GET "/admin/orders?status=DELIVERED" "" "$ADMIN_ACCESS"
+  check "admin: filter by status" 200
+  request GET "/admin/orders/$FLOW" "" "$ADMIN_ACCESS"
+  check "admin: open any order" 200
+  check_contains "admin: the detail shows who placed it" '"email":"smoke'
+  request GET "/admin/orders/$NO_SUCH_ID" "" "$ADMIN_ACCESS"
+  check "admin: an unknown order" 404
+  request GET "/admin/orders?status=BOGUS" "" "$ADMIN_ACCESS"
+  check "admin: an unknown status is rejected" 400
+
+  # Private data must not be cached
+  CACHE_ORDERS=$(curl -s -D - -o /dev/null "$BASE_URL/orders" -H "Authorization: Bearer $ACCESS" | grep -ci "cache-control: private, no-store")
+  check_equals "orders: responses are private and not cacheable" 1 "$CACHE_ORDERS"
+  CACHE_ADMIN=$(curl -s -D - -o /dev/null "$BASE_URL/admin/orders" -H "Authorization: Bearer $ADMIN_ACCESS" | grep -ci "cache-control: private, no-store")
+  check_equals "admin: responses are private and not cacheable" 1 "$CACHE_ADMIN"
+
+  # Hide the test products from the shop
+  for TEST_PRODUCT in "$OA" "$OB" "$OC" "$OD"; do
+    request DELETE "/admin/products/$TEST_PRODUCT" "" "$ADMIN_ACCESS"
+    check "orders cleanup: hide a test product" 204
+  done
+else
+  echo "SKIP  order tests (they need the admin account, run: npm run seed:admin)"
+fi
+
+# --- The 50-buyer race: the same test as `npm run test:concurrency` ---
+if [ "${SKIP_CONCURRENCY:-0}" = "1" ]; then
+  echo "SKIP  50-buyer race test (SKIP_CONCURRENCY=1)"
+elif BASE_URL="$BASE_URL" npm run --silent test:concurrency > /tmp/smoke-concurrency.log 2>&1; then
+  echo "PASS  50 buyers, one last item: exactly one wins and the books balance"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL  50-buyer race test (last lines of its log:)"
+  tail -n 15 /tmp/smoke-concurrency.log | sed 's/^/      /'
+  FAIL=$((FAIL + 1))
 fi
 
 # --- Refresh token rotation ---
