@@ -24,6 +24,8 @@ import {
 } from '../utils/AppError';
 import { isPrismaError } from '../utils/prismaErrors';
 import { buildPagination } from '../utils/pagination';
+import type { OrderStatus } from '@prisma/client';
+import { CANCELLABLE_BY_CUSTOMER, sourcesOf } from '../utils/orderStatus';
 
 type Shipping = CreateOrderInput['shipping'];
 type Placed = { order: OrderWithItems; replayed: boolean };
@@ -171,6 +173,73 @@ async function placeOrder(
   );
 }
 
+// Runs transactional work again if the database rolled it back (deadlock or write conflict)
+async function withTxRetries<T>(work: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; attempt < MAX_TX_ATTEMPTS; attempt++) {
+    try {
+      return await work();
+    } catch (err) {
+      if (isPrismaError(err, 'P2034')) continue;
+      if (isPrismaError(err, 'P2028')) throw busy();
+      throw err;
+    }
+  }
+  throw busy();
+}
+
+// Cancels a PENDING order and puts its stock back, all in ONE transaction.
+// The Week 9 "expired orders" job will reuse this by calling it without an owner.
+async function cancelOrder(
+  orderId: string,
+  ownerId?: string,
+): Promise<OrderWithItems> {
+  return prisma.$transaction(
+    async (tx) => {
+      // 1. Lock the order. A second cancel of the same order waits here until we finish
+      const locked = await orderRepository.lockOrder(tx, orderId, ownerId);
+      if (!locked) throw new NotFoundError('Order not found');
+
+      // 2. Already cancelled: repeating the request is harmless, and stock is NOT restored again
+      if (locked.status === 'CANCELLED') {
+        return orderRepository.findWithItems(tx, orderId);
+      }
+
+      // 3. Only some states can be cancelled
+      if (!CANCELLABLE_BY_CUSTOMER.includes(locked.status)) {
+        throw new ConflictError('This order can no longer be cancelled');
+      }
+
+      // 4. Lock the stock rows in the same order as checkout does, then put the stock back
+      const items = await orderRepository.findOrderItems(tx, orderId);
+      if (items.length > 0) {
+        await orderRepository.lockStock(
+          tx,
+          items.map((item) => item.productId),
+        );
+        for (const item of items) {
+          await orderRepository.incrementStock(
+            tx,
+            item.productId,
+            item.quantity,
+          );
+        }
+      }
+
+      // 5. Mark the order cancelled
+      return orderRepository.cancel(tx, orderId);
+    },
+    { maxWait: 10_000, timeout: 15_000 },
+  );
+}
+
+async function loadAdminOrder(id: string) {
+  const order = await orderRepository.adminFindById(id);
+  if (!order) {
+    throw new NotFoundError('Order not found');
+  }
+  return toAdminOrderDetail(order);
+}
+
 export const orderService = {
   async checkout(
     userId: string,
@@ -244,5 +313,42 @@ export const orderService = {
       throw new NotFoundError('Order not found');
     }
     return toAdminOrderDetail(order);
+  },
+
+  async cancelMine(userId: string, id: string) {
+    const order = await withTxRetries(() => cancelOrder(id, userId));
+    return toOrderResponse(order);
+  },
+
+  // Ship or deliver. One conditional UPDATE decides, so parallel requests cannot both "win"
+  async adminUpdateStatus(
+    id: string,
+    target: Extract<OrderStatus, 'SHIPPED' | 'DELIVERED'>,
+  ) {
+    const now = new Date();
+    const data =
+      target === 'SHIPPED'
+        ? { status: target, shippedAt: now }
+        : { status: target, deliveredAt: now };
+
+    const changed = await orderRepository.transition(
+      id,
+      sourcesOf(target),
+      data,
+    );
+
+    if (!changed) {
+      const current = await orderRepository.findStatus(id);
+      if (!current) throw new NotFoundError('Order not found');
+
+      // Already in the requested state: repeating the request is harmless
+      if (current.status !== target) {
+        throw new ConflictError(
+          `Cannot move an order from ${current.status} to ${target}`,
+        );
+      }
+    }
+
+    return loadAdminOrder(id);
   },
 };

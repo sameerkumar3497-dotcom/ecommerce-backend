@@ -1,5 +1,8 @@
 import { NextFunction, Request, Response } from 'express';
-import type { CreateOrderInput } from '../schemas/order.schemas';
+import type {
+  CreateOrderInput,
+  UpdateOrderStatusInput,
+} from '../schemas/order.schemas';
 import type {
   ListAdminOrdersQuery,
   ListMyOrdersQuery,
@@ -72,6 +75,30 @@ export const orderController = {
     try {
       const { id } = req.params as { id: string };
       const order = await orderService.adminGet(id);
+      res.status(200).json({ order });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async cancelMine(req: Request, res: Response, next: NextFunction) {
+    try {
+      if (!req.user) {
+        throw new UnauthorizedError();
+      }
+      const { id } = req.params as { id: string };
+      const order = await orderService.cancelMine(req.user.id, id);
+      res.status(200).json({ order });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async adminUpdateStatus(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { id } = req.params as { id: string };
+      const { status }: UpdateOrderStatusInput = req.body;
+      const order = await orderService.adminUpdateStatus(id, status);
       res.status(200).json({ order });
     } catch (err) {
       next(err);

@@ -34,5 +34,10 @@ router.get(
   orderController.listMine,
 );
 router.get('/:id', validateParams(idParamSchema), orderController.getMine);
+router.post(
+  '/:id/cancel',
+  validateParams(idParamSchema),
+  orderController.cancelMine,
+);
 
 export default router;

@@ -35,4 +35,13 @@ export const createOrderSchema = z.object({
   shipping: shippingSchema,
 });
 
+// Admins can only ship and deliver. PAID comes from a real payment (Week 7),
+// and CANCELLED has its own endpoint.
+export const updateOrderStatusSchema = z.object({
+  status: z.enum(['SHIPPED', 'DELIVERED'], {
+    error: 'status must be SHIPPED or DELIVERED',
+  }),
+});
+
 export type CreateOrderInput = z.infer<typeof createOrderSchema>;
+export type UpdateOrderStatusInput = z.infer<typeof updateOrderStatusSchema>;

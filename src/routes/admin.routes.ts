@@ -21,6 +21,7 @@ import {
   updateProductSchema,
   updateStockSchema,
 } from '../schemas/product.schemas';
+import { updateOrderStatusSchema } from '../schemas/order.schemas';
 
 const router = Router();
 
@@ -105,6 +106,12 @@ router.get(
   '/orders/:id',
   validateParams(idParamSchema),
   orderController.adminGet,
+);
+router.patch(
+  '/orders/:id/status',
+  validateParams(idParamSchema),
+  validate(updateOrderStatusSchema),
+  orderController.adminUpdateStatus,
 );
 
 export default router;
