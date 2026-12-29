@@ -146,7 +146,8 @@ model Order {
   createdAt      DateTime  @default(now()) @map("created_at")
   updatedAt      DateTime  @updatedAt @map("updated_at")
 
-  items OrderItem[]
+  items    OrderItem[]
+  payments Payment[]
 
   @@unique([userId, idempotencyKey])
   @@index([userId, createdAt])
@@ -168,4 +169,75 @@ model OrderItem {
   @@unique([orderId, productId])
   @@index([productId])
   @@map("order_items")
+}
+
+enum PaymentStatus {
+  CREATED
+  AUTHORIZED
+  CAPTURED
+  FAILED
+}
+
+enum RefundStatus {
+  PENDING
+  PROCESSED
+  FAILED
+}
+
+enum RefundReason {
+  ORDER_CANCELLED
+  DUPLICATE_PAYMENT
+  LATE_PAYMENT
+}
+
+model Payment {
+  id                String        @id @default(uuid())
+  orderId           String        @map("order_id")
+  order             Order         @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  razorpayOrderId   String        @unique @map("razorpay_order_id")
+  razorpayPaymentId String?       @unique @map("razorpay_payment_id")
+  razorpaySignature String?       @map("razorpay_signature")
+  status            PaymentStatus @default(CREATED)
+  amountPaise       Int           @map("amount_paise")
+  currency          String        @default("INR")
+  method            String?
+  failureCode       String?       @map("failure_code")
+  failureReason     String?       @map("failure_reason")
+  authorizedAt      DateTime?     @map("authorized_at")
+  capturedAt        DateTime?     @map("captured_at")
+  failedAt          DateTime?     @map("failed_at")
+  createdAt         DateTime      @default(now()) @map("created_at")
+  updatedAt         DateTime      @updatedAt @map("updated_at")
+
+  refunds Refund[]
+
+  @@index([orderId, createdAt])
+  @@map("payments")
+}
+
+model Refund {
+  id               String       @id @default(uuid())
+  paymentId        String       @map("payment_id")
+  payment          Payment      @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  razorpayRefundId String?      @unique @map("razorpay_refund_id")
+  amountPaise      Int          @map("amount_paise")
+  status           RefundStatus @default(PENDING)
+  reason           RefundReason
+  processedAt      DateTime?    @map("processed_at")
+  createdAt        DateTime     @default(now()) @map("created_at")
+  updatedAt        DateTime     @updatedAt @map("updated_at")
+
+  @@index([paymentId])
+  @@map("refunds")
+}
+
+model WebhookEvent {
+  id         String   @id @default(uuid())
+  eventId    String   @unique @map("event_id")
+  type       String
+  payload    Json
+  receivedAt DateTime @default(now()) @map("received_at")
+
+  @@index([receivedAt])
+  @@map("webhook_events")
 }
