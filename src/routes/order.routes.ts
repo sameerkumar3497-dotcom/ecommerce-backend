@@ -10,6 +10,7 @@ import {
 import { idParamSchema } from '../schemas/common.schemas';
 import { createOrderSchema } from '../schemas/order.schemas';
 import { listMyOrdersQuerySchema } from '../schemas/orderQuery.schemas';
+import { paymentController } from '../controllers/payment.controller';
 
 const router = Router();
 
@@ -38,6 +39,11 @@ router.post(
   '/:id/cancel',
   validateParams(idParamSchema),
   orderController.cancelMine,
+);
+router.post(
+  '/:id/pay',
+  validateParams(idParamSchema),
+  paymentController.create,
 );
 
 export default router;

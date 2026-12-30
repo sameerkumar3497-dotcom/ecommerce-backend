@@ -27,4 +27,12 @@ export const env = {
     apiKey: process.env.CLOUDINARY_API_KEY,
     apiSecret: process.env.CLOUDINARY_API_SECRET,
   },
+
+  razorpay: {
+    keyId: process.env.RAZORPAY_KEY_ID,
+    keySecret: process.env.RAZORPAY_KEY_SECRET,
+    webhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET, // used in Step 4
+    // Normally never changed. Later it lets tests point at a fake Razorpay
+    apiUrl: process.env.RAZORPAY_API_URL ?? 'https://api.razorpay.com/v1',
+  },
 };
