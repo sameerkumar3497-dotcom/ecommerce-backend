@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dev checkout (test mode only)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+    label { display: block; margin: 1rem 0 0.25rem; font-weight: 600; }
+    input { width: 100%; padding: 0.5rem; box-sizing: border-box; font-family: monospace; }
+    button { margin-top: 1rem; padding: 0.6rem 1.2rem; font-size: 1rem; cursor: pointer; }
+    .warn { background: #fff7e6; border: 1px solid #f5c26b; padding: 0.75rem; border-radius: 6px; }
+    pre { background: #111; color: #d6e2ff; padding: 1rem; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; min-height: 6rem; }
+  </style>
+</head>
+<body>
+  <h1>Dev checkout <small>(test mode only)</small></h1>
+  <p class="warn">
+    A development tool, not served in production. Use test accounts and Razorpay <b>test</b> keys only.
+    Test card: 5267 3181 8797 5449, any future expiry, any CVV. Then press <b>Success</b> on the mock bank page.
+  </p>
+
+  <label for="token">Access token (from POST /auth/login)</label>
+  <input id="token" type="password" autocomplete="off">
+
+  <label for="orderId">Order id (a PENDING order of that user)</label>
+  <input id="orderId" autocomplete="off">
+
+  <button id="payBtn">Create payment and open Checkout</button>
+
+  <h2>Log</h2>
+  <pre id="log"></pre>
+
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+  <script>
+    var logEl = document.getElementById('log');
+
+    // textContent (never innerHTML), so nothing from the server can run as code
+    function log(title, data) {
+      var line = '[' + new Date().toLocaleTimeString() + '] ' + title +
+        (data === undefined ? '' : '\n' + JSON.stringify(data, null, 2));
+      logEl.textContent = line + '\n\n' + logEl.textContent;
+    }
+
+    async function api(method, path, body) {
+      var token = document.getElementById('token').value.trim();
+      var res = await fetch(path, {
+        method: method,
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : undefined
+      });
+      var data = null;
+      try { data = await res.json(); } catch (e) { /* not JSON */ }
+      return { status: res.status, data: data };
+    }
+
+    // The browser's result is only a hint. The webhook (Step 4) is what marks an order PAID,
+    // so a real frontend shows "confirming your payment..." and checks the order again.
+    async function pollOrder(orderId) {
+      for (var i = 1; i <= 15; i++) {
+        var result = await api('GET', '/orders/' + orderId);
+        var orderStatus = result.data && result.data.order ? result.data.order.status : '?';
+        log('Order status check ' + i + ' (HTTP ' + result.status + ')', { status: orderStatus });
+        if (orderStatus === 'PAID') { log('The order is PAID'); return; }
+        await new Promise(function (resolve) { setTimeout(resolve, 2000); });
+      }
+      log('Not PAID after 30 seconds. Until the webhook arrives (Step 4), this is expected.');
+    }
+
+    document.getElementById('payBtn').addEventListener('click', async function () {
+      var orderId = document.getElementById('orderId').value.trim();
+
+      var created = await api('POST', '/orders/' + orderId + '/pay');
+      log('Create payment: HTTP ' + created.status, created.data);
+      if (created.status !== 201) { return; }
+      var p = created.data.payment;
+
+      var rzp = new Razorpay({
+        key: p.keyId,
+        amount: p.amountPaise,
+        currency: p.currency,
+        name: p.checkout.name,
+        description: p.checkout.description,
+        order_id: p.razorpayOrderId,
+        prefill: p.checkout.prefill,
+        theme: { color: '#2b6cb0' },
+        handler: async function (response) {
+          log('Checkout says the payment succeeded', response);
+          var verified = await api('POST', '/payments/verify', response);
+          log('Server verification: HTTP ' + verified.status, verified.data);
+          pollOrder(orderId);
+        },
+        modal: { ondismiss: function () { log('Checkout window closed'); } }
+      });
+
+      rzp.on('payment.failed', function (response) {
+        log('Payment failed (you can retry inside the same window)', response.error);
+      });
+
+      rzp.open();
+    });
+  </script>
+</body>
+</html>

@@ -30,4 +30,36 @@ export const paymentRepository = {
       select: { id: true, status: true, amountPaise: true, currency: true },
     });
   },
+
+  // The payment attempt for a Razorpay order, only if the order belongs to this user
+  findByRazorpayOrderIdForUser(userId: string, razorpayOrderId: string) {
+    return prisma.payment.findFirst({
+      where: { razorpayOrderId, order: { userId } },
+      select: {
+        id: true,
+        status: true,
+        razorpayPaymentId: true,
+        order: { select: { id: true, status: true } },
+      },
+    });
+  },
+
+  // Moves a payment forward to AUTHORIZED, but only from CREATED or FAILED.
+  // One conditional UPDATE: it can never pull a CAPTURED payment backwards.
+  async markAuthorized(
+    razorpayOrderId: string,
+    razorpayPaymentId: string,
+    razorpaySignature: string,
+  ): Promise<boolean> {
+    const { count } = await prisma.payment.updateMany({
+      where: { razorpayOrderId, status: { in: ['CREATED', 'FAILED'] } },
+      data: {
+        status: 'AUTHORIZED',
+        razorpayPaymentId,
+        razorpaySignature,
+        authorizedAt: new Date(),
+      },
+    });
+    return count === 1;
+  },
 };

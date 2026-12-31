@@ -9,6 +9,9 @@ import categoryRouter from './routes/category.routes';
 import productRouter from './routes/product.routes';
 import cartRouter from './routes/cart.routes';
 import orderRouter from './routes/order.routes';
+import { env } from './config/env';
+import devRouter from './routes/dev.routes';
+import paymentRouter from './routes/payment.routes';
 import { errorHandler, notFoundHandler } from './middlewares/error.middleware';
 
 export const app = express();
@@ -53,6 +56,10 @@ app.use('/categories', categoryRouter);
 app.use('/products', productRouter);
 app.use('/cart', cartRouter);
 app.use('/orders', orderRouter);
+app.use('/payments', paymentRouter);
+if (!env.isProduction) {
+  app.use('/dev', devRouter);
+}
 app.use('/admin', adminRouter);
 
 app.use(notFoundHandler);
